@@ -145,23 +145,67 @@ function startingGrace(st, key) {
   return typeof t === 'number' && Date.now() - t < START_GRACE_MS;
 }
 
-async function plan(cfg, st) {
+// prune=false 时只做分组与端口规划、不动孤儿进程：status 是声明「只读、不加锁」
+// 的入口，带着杀进程副作用的话，与 /hr-join 并发导致分组键瞬时变化时，
+// 可能把正在服务的实例当孤儿杀掉（pid 也不做身份校验的旧问题一并修掉）
+async function plan(cfg, st, { prune = true } = {}) {
   const groups = new Map();
   for (const p of cfg.providers || []) {
     if (!p || !p.format || !p.upstream) {
       console.error(`跳过不完整的供应商注册（缺 format/upstream，请用 /hr-join 重新接入）：${(p && (p.name || p.id)) || '未知'}`);
       continue;
     }
-    const key = `${p.format}|${p.upstream}`;
+    // 实例分组键。三种情况，按优先级：
+    // 1) 供应商登记了 chainTarget（代理链要求压缩完再交给下一跳）：按 chainTarget 分组。
+    //    此时 upstream 仍是真实厂商地址（面板照旧显示），但实例要发往 chainTarget。
+    //    同一 chainTarget 的不同上游可以共用一个实例吗——不能，headroom 实例的出口
+    //    地址是固定的，所以链目标 + 格式相同就能共用，真实上游由下一跳按 key 分流。
+    //    注意：这种分组下忽略供应商的 proxy——实例的出口是本机链转发器，走外网代理
+    //    连本机端口只会失败（clash 不转发回环连接）；真正出网由链转发器按链上
+    //    自定义代理节点负责，和供应商级 proxy 是两码事。历史登记里的 proxy 字段
+    //    （软件代理时代写的）留着不影响，只是不再参与链分组
+    // 2) 没有 chainTarget：沿用「格式 + 上游 + 出口代理」（原有行为）。
+    // proxy 缺省视为空串，老条目（没有 proxy 字段）落进原来的分组，行为不变。
+    const proxy = typeof p.proxy === 'string' ? p.proxy.trim() : '';
+    const target = typeof p.chainTarget === 'string' ? p.chainTarget.trim() : '';
+    const key = target
+      ? `${p.format}|chain:${target}`
+      : `${p.format}|${p.upstream}${proxy ? `|${proxy}` : ''}`;
     if (!groups.has(key)) groups.set(key, []);
     groups.get(key).push(p);
   }
   cfg.instances = cfg.instances || {};
   st.instances = st.instances || {};
+  // 清掉不属于当前任何分组的实例键。这些是历史残留：供应商改过 baseUrl / chainTarget
+  // 被清掉之后，旧分组键还留在 instances 里。不清的后果是面板会显示已经不存在实例，
+  // 而且残留键占着端口号，新的分组找不到它、又因为端口被占而跳到别的段。
+  // 对应的进程也要一并收掉：状态 pid 一旦从 st.instances 里删掉，就再没人管它了，
+  // 不杀会变成孤儿一直占着端口（分组从直连切到 chain 时必然发生）
+  const orphans = [];
+  for (const key of Object.keys(cfg.instances)) {
+    if (!groups.has(key)) delete cfg.instances[key];
+  }
+  // 状态文件里的残留 pid：收进程 + 删记录。留着会让下一轮把「已经不存在的分组」
+  // 当成自己在跑的实例，pid 复用后还可能误判成存活
+  for (const key of Object.keys(st.instances)) {
+    if (groups.has(key)) continue;
+    const pid = st.instances[key];
+    if (pid) orphans.push(pid);
+    delete st.instances[key];
+  }
+  if (prune) for (const pid of orphans) await killTree(pid); // eslint-disable-line no-await-in-loop
+  if (st.startedAt && typeof st.startedAt === 'object') {
+    for (const key of Object.keys(st.startedAt)) {
+      if (!groups.has(key)) delete st.startedAt[key];
+    }
+  }
   const used = new Set();
   let next = BASE_PORT;
   const findFree = async () => {
-    while (!await canBind(next) || used.has(next)) next += 1;
+    // 有界探测：不设上限的话段内全占时 next 无限自增，越过 65535 后 canBind
+    // 永远失败，这里就成死循环了
+    while (next <= 65535 && (!await canBind(next) || used.has(next))) next += 1; // eslint-disable-line no-await-in-loop
+    if (next > 65535) throw new Error('无可用端口（探测段已用尽）');
     used.add(next);
     return next;
   };
@@ -176,14 +220,53 @@ async function plan(cfg, st) {
       port = await findFree();
       cfg.instances[key] = port;
     }
-    plans.push({ key, port, format: provs[0].format, upstream: provs[0].upstream, providers: provs, pid: ourPid });
+    plans.push({
+      key, port,
+      format: provs[0].format,
+      // upstream 是真实厂商地址（面板显示用），target 才是这个实例实际发往的地址
+      upstream: provs[0].upstream,
+      target: (typeof provs[0].chainTarget === 'string' && provs[0].chainTarget.trim())
+        || provs[0].upstream,
+      // 出口代理只在「直连真实上游」时生效；走链（target 是本机转发器）时必须为空，
+      // 用代理连本机端口会被代理拒绝（clash 不转发回环连接）
+      proxy: targetOfGroup(provs)
+        ? ''
+        : (typeof provs[0].proxy === 'string' ? provs[0].proxy.trim() : ''),
+      providers: provs, pid: ourPid,
+    });
   }
   return plans;
+}
+
+// 这一组供应商是否都走链（有 chainTarget）。只要有 chainTarget 就按链分组处理
+function targetOfGroup(provs) {
+  return !!(provs[0] && typeof provs[0].chainTarget === 'string' && provs[0].chainTarget.trim());
+}
+
+// pid 可能被系统复用给无关长驻程序：不校验命令行就杀，误杀比留孤儿严重得多。
+// 只杀命令行里带 headroom 的；认不出身份就留着，等下一轮再收
+async function pidIsHeadroom(pid) {
+  try {
+    if (process.platform === 'linux') {
+      return /headroom/i.test(readFileSync(`/proc/${pid}/cmdline`, 'utf8'));
+    }
+    if (process.platform === 'win32') {
+      const out = await new Promise((resolve) => {
+        execFile('tasklist', ['/FI', `PID eq ${pid}`, '/FO', 'CSV', '/NH'], { timeout: 5000, windowsHide: true }, (err, stdout) => resolve(err ? '' : String(stdout || '')));
+      });
+      return /headroom/i.test(out);
+    }
+    const out = await new Promise((resolve) => {
+      execFile('ps', ['-p', String(pid), '-o', 'command='], { timeout: 5000, windowsHide: true }, (err, stdout) => resolve(err ? '' : String(stdout || '')));
+    });
+    return /headroom/i.test(out);
+  } catch { return false; }
 }
 
 async function killTree(pid) {
   if (!pid) return;
   try { process.kill(pid, 0); } catch { return; }
+  if (!(await pidIsHeadroom(pid))) return;
   if (process.platform === 'win32') {
     // taskkill 要等它跑完：发完信号就返回的话，doStop 紧接着删状态文件、restart
     // 又去拉新进程，会撞上还没退干净的旧进程还占着端口
@@ -216,7 +299,13 @@ async function doEnsure() {
   // 读配置时的旧快照整个写回，会把别人的修改覆盖丢失。这里重新同步读一次，只合并
   // 本次分配的实例端口键，其余键用刚读到的值
   const merged = readConfig();
-  merged.instances = { ...(merged.instances || {}) };
+  // 只保留本轮分组对应的实例键：重读配置是为了别覆盖别人的改动，但 instances 里
+  // 不属于任何分组的残留键必须丢掉（plan() 里已经删过一遍，这里重读又带回来了）
+  const planKeys = new Set(plans.map((pl) => pl.key));
+  merged.instances = {};
+  for (const [k, v] of Object.entries(cfg.instances || {})) {
+    if (planKeys.has(k)) merged.instances[k] = v;
+  }
   for (const pl of plans) merged.instances[pl.key] = pl.port;
   writeConfig(merged);
   writeState(st0);
@@ -239,9 +328,14 @@ async function doEnsure() {
     // 上游用 CLI 参数显式指定。注意不要传 --backend：默认（passthrough）会按鉴权风格
     // 自动选 anthropic/openai 上游并使用下面的 URL 覆盖；传 --backend openai 会覆写成
     // litellm 的 openai 提供者（无视自定义 URL 直连 api.openai.com，实测被墙即报错）
+    // 发往 target：登记了 chainTarget 时是代理链的下一跳（注入转发器），
+    // 否则就是真实上游，与原来一致。
     const proxyArgs = ['proxy', '--port', String(pl.port)];
-    if (pl.format === 'anthropic') proxyArgs.push('--anthropic-api-url', pl.upstream);
-    else proxyArgs.push('--openai-api-url', pl.upstream);
+    if (pl.format === 'anthropic') proxyArgs.push('--anthropic-api-url', pl.target);
+    else proxyArgs.push('--openai-api-url', pl.target);
+    // 每实例独立的上游 HTTP 代理：headroom 自己有 --http-proxy（等价 HEADROOM_HTTP_PROXY），
+    // 只作用于它发往上游的请求。空 = 沿用进程环境里的 HTTP(S)_PROXY（旧行为）。
+    if (pl.proxy) proxyArgs.push('--http-proxy', pl.proxy);
     const backend = cfg.kompressBackend;
     if (backend && backend !== 'auto') env.HEADROOM_KOMPRESS_BACKEND = backend;
     try {
@@ -399,13 +493,25 @@ export async function statusData() {
   }
   const routerPort = (cfg.router && cfg.router.port) || 8787;
   const st = readState();
-  const plans = await plan(cfg, st);
+  const plans = await plan(cfg, st, { prune: false }); // 只读入口：孤儿进程留给 ensure 收
   const instances = [];
   for (const pl of plans) {
+    // 这一组里各供应商的真实上游可能不同（同一个压缩实例可以承载多个厂商的请求，
+    // 由下一跳按 API key 分流），所以除了首个上游还要带上完整清单，
+    // 界面据此显示「多个上游」而不是误报成第一个厂商
+    const upstreams = [...new Set(pl.providers.map((p) => String(p.upstream || '').trim()).filter(Boolean))];
+    // 出口代理：直连上游的实例才显示（pl.proxy 已在链分组下置空）；
+    // 走链的实例出口是本机转发器，面板上不标代理
+    const proxies = pl.proxy ? [pl.proxy] : [];
     instances.push({
       port: pl.port,
       format: pl.format,
       upstream: pl.upstream,
+      ids: pl.providers.map((p) => p.id || ''),
+      target: pl.target, // 实际出口：走链时是链转发器地址，否则等于 upstream
+      onChain: pl.target !== pl.upstream,
+      upstreams,
+      proxies,
       up: await portUp(pl.port),
       providers: pl.providers.map((p) => p.name || p.id),
     });
@@ -429,11 +535,14 @@ async function doStatus() {
     return 3;
   }
   const { router, instances } = data;
-  // 人读摘要
+  // 人读摘要：走链的显示链地址（真实出口），不显示被代理的厂商域名
   console.log(`路由器 127.0.0.1:${router.port}：${router.up ? '运行中' : '未运行'}`);
   for (const it of instances) {
     const names = it.providers.join('、');
-    console.log(`  实例 :${it.port} ${it.format} → ${it.upstream} ${it.up ? '运行中' : '未运行'} | 供应商：${names}`);
+    const where = it.onChain ? `链 ${it.target}` : it.upstream;
+    const extra = it.upstreams.length > 1 ? ` | 上游：${it.upstreams.join('、')}` : '';
+    const via = it.proxies.length ? ` | 经 ${it.proxies.join('、')}` : '';
+    console.log(`  实例 :${it.port} ${it.format} → ${where} ${it.up ? '运行中' : '未运行'} | 供应商：${names}${extra}${via}`);
   }
   // —— 机器可读字段：字段名与单实例模式（ensure-proxy 的 status）对齐，已发布的
   // ZCode Pro（parseHeadroomStatus 只认这些字段）无需更新即可恢复“运行中”判定；
@@ -444,7 +553,15 @@ async function doStatus() {
   console.log(`managed-by-plugin: ${data.managed ? 'yes' : 'no'}`);
   console.log(`instances: ${instances.length}`);
   for (const it of instances) {
-    console.log(`instance: ${it.port} ${it.format} ${it.upstream} ${it.up ? 'up' : 'down'} ${it.providers.join('、')}`);
+    // instance: <端口> <格式> <上游> <up|down> <供应商列表> [|target=<实际出口>]
+    // 上游字段保持真实厂商地址（旧解析器照旧能读）；走链时在行尾追加实际出口，
+    // 新版 ZCode Pro（parseHeadroomStatus）解析后剥掉这一段。旧版会把 |target=…
+    // 并进供应商列表，只影响显示、不影响运行状态判定
+    const tail = it.onChain ? ` |target=${it.target}` : '';
+    const idTail = (it.ids && it.ids.length) ? ` |ids=${it.ids.join(',')}` : '';
+    const ups = it.upstreams.length > 1 ? ` |upstreams=${it.upstreams.join(',')}` : '';
+    const px = it.proxies.length ? ` |proxies=${it.proxies.join(',')}` : '';
+    console.log(`instance: ${it.port} ${it.format} ${it.upstream} ${it.up ? 'up' : 'down'} ${it.providers.join('、')}${tail}${ups}${px}${idTail}`);
   }
   console.log(`current-backend: ${data.backend}`);
   console.log(`desired-backend: ${data.backend}`);
@@ -468,7 +585,14 @@ function serve() {
     const m = new Map();
     const c = readConfig();
     for (const p of c.providers || []) {
-      const inst = (c.instances || {})[`${p.format}|${p.upstream}`];
+      // 与 plan() 用同一个分组键（含 chainTarget / 出口代理），两处必须一致，
+      // 否则路由查不到实例 → 502。走链时同样忽略 proxy（plan 里已说明原因）
+      const proxy = typeof p.proxy === 'string' ? p.proxy.trim() : '';
+      const target = typeof p.chainTarget === 'string' ? p.chainTarget.trim() : '';
+      const key = target
+        ? `${p.format}|chain:${target}`
+        : `${p.format}|${p.upstream}${proxy ? `|${proxy}` : ''}`;
+      const inst = (c.instances || {})[key];
       if (inst) m.set(String(p.keyHash), inst);
     }
     return m;

@@ -26,7 +26,7 @@
 
 ### 🚀 日常命令
 
-- `/hr-status`：代理状态 + doctor 健康检查 + token 节省报告
+- `/hr-status`：代理状态 + doctor 健康检查 + token 节省报告（只读——只查不动，不会启动、停止或重拉任何实例）
 - `/hr-proxy start|stop|status|restart`：代理管理（日志 `~/.zcode-headroom-proxy.log`）；`/hr-proxy backend cpu|auto`：切换压缩设备；`/hr-proxy power battery|saver|off`：省电自动切换模式（battery 拔电即 CPU；saver 仅省电档 CPU）
 - `/hr dashboard`：浏览器实时节省报表；`/hr inspect`：对比原文与压缩结果；其余子命令原样传入
 

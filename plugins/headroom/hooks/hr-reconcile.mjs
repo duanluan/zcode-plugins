@@ -104,18 +104,23 @@ function readZcodeProviders() {
     : [...new Set([...ruleById.keys(), ...Object.keys(providersMap)])];
 
   const out = [];
+  const allIds = []; // 全集：key/地址残缺的也算存在，判定「已删除」用它
   for (const id of ids) {
     if (id.startsWith('builtin:')) continue; // 自带供应商走内部 OAuth，不参与路由
+    allIds.push(id);
     if (!Object.hasOwn(providersMap, id) && !ruleById.has(id)) continue;
     const rule = ruleById.get(id);
     const prov = providersMap[id];
     const baseURL = str(rule?.config?.api?.baseUrl) || str(prov?.options?.baseURL);
     const apiKey = str(rule?.config?.access?.apiKey) || str(prov?.options?.apiKey);
     const name = str(rule?.providerName) || str(prov?.name) || id;
+    // key 或地址暂时为空（用户还没填/正在编辑）不进对账，但登记必须保留：
+    // 拿残缺名单当全集会把它当已删除，登记（upstream/origBaseURL/chainTarget）
+    // 被静默清掉，还原能力永久降级
     if (!baseURL || !apiKey) continue;
     out.push({ id, name, baseURL, apiKey, apiType: rule?.config?.api?.type });
   }
-  return out;
+  return { list: out, allIds };
 }
 
 function readProviders() {
@@ -133,7 +138,7 @@ function readProviders() {
 // 写回：重新读一次配置再按 id 合并，只改本次动过的条目，其余键与条目原样保留。
 // entry 是整条替换（残缺条目补全时用），同 id 已存在就覆盖，避免重复条目。
 // 读失败直接抛错——绝不能以空对象为底重写，那会丢掉 router/instances/kompressBackend。
-function writeProviders(updates) {
+function writeProviders(updates, removeIds = []) {
   const fresh = readJson(configFile());
   if (fresh === null || fresh === undefined || typeof fresh !== 'object') {
     const err = new Error('headroom.json 读取失败或已损坏，拒绝写入');
@@ -141,6 +146,7 @@ function writeProviders(updates) {
     throw err;
   }
   const list = Array.isArray(fresh.providers) ? fresh.providers : [];
+  const gone = new Set(removeIds);
   for (const u of updates) {
     const i = list.findIndex((p) => p && p.id === u.id);
     if (u.entry) {
@@ -150,7 +156,7 @@ function writeProviders(updates) {
       list[i] = { ...list[i], ...u.patch };
     }
   }
-  fresh.providers = list;
+  fresh.providers = gone.size ? list.filter((p) => p && !gone.has(p.id)) : list;
   writeFileAtomic(configFile(), JSON.stringify(fresh, null, 2) + '\n');
 }
 
@@ -175,7 +181,7 @@ export function reconcileProviders() {
   let zcode;
   try {
     stored = readProviders();
-    zcode = readZcodeProviders();
+    zcode = readZcodeProviders().list;
   } catch (err) {
     console.error(`hr-reconcile: 读取配置失败，跳过对账：${err?.message || err}`);
     return { fixed, pending, unchanged, failed: true };
@@ -183,7 +189,8 @@ export function reconcileProviders() {
 
   const isLocal = localRouterMatcher();
   const targets = zcode.filter((p) => isLocal(p.baseURL));
-  if (!targets.length) return { fixed, pending, unchanged };
+  // 没有任何指本地路由的供应商时也继续往下走：已删除供应商的登记清理
+  // 不依赖 targets（用户把走 8787 的全删了，登记更得清）
 
   const byId = new Map();
   for (const p of stored) if (p && typeof p.id === 'string') byId.set(p.id, p);
@@ -218,7 +225,7 @@ export function reconcileProviders() {
   }
 
   const updates = [];
-  for (const t of targets) {
+  for (const t of targets.length ? targets : []) {
     const hash = finalHashFor(t);
     const existing = completeById.get(t.id);
 
@@ -233,6 +240,12 @@ export function reconcileProviders() {
           pending.push({ id: t.id, name: t.name, reason: 'key-conflict' });
           continue;
         }
+      }
+      // 显示名无条件同步（按 id 匹配）：用户在 ZCode 里改名后，登记里的 name 若
+      // 不跟着变，面板和 /hr-join off 都会按旧名找不到。不依赖 key 变化触发
+      if (existing.name !== t.name) {
+        updates.push({ id: t.id, patch: { name: t.name } });
+        fixed.push({ id: t.id, name: t.name, action: 'rename' });
       }
       if (existing.keyHash === hash) {
         unchanged += 1;
@@ -250,10 +263,24 @@ export function reconcileProviders() {
     pending.push({ id: t.id, name: t.name, reason: byId.has(t.id) ? 'incomplete-record' : 'not-registered' });
   }
 
-  if (updates.length) {
+  // —— 已删除供应商：登记跟着删 ——
+  // 登记里的 id 在 ZCode 供应商全集（providerRules 全部，含直连的）里找不到，
+  // 说明用户把它删了。留着无害但会永远占一个 keyHash 和实例分组名额，
+  // 而且链那边还会继续给它写 chainTarget
+  // 判「已删除」用全集（含 key/地址残缺的），不是上面参与对账的子集
+  const zcodeAllIds = new Set(readZcodeProviders().allIds);
+  const removeIds = [];
+  for (const p of stored) {
+    if (!p || typeof p.id !== 'string') continue;
+    if (zcodeAllIds.has(p.id)) continue;
+    removeIds.push(p.id);
+    fixed.push({ id: p.id, name: p.name || p.id, action: 'removed' });
+  }
+
+  if (updates.length || removeIds.length) {
     try {
       backupConfig();
-      writeProviders(updates);
+      writeProviders(updates, removeIds);
     } catch (err) {
       console.error(`hr-reconcile: 写入 headroom.json 失败，本次未改动：${err?.message || err}`);
       // 写失败＝实际没修好，不能上报 fixed，也不能当作“没有问题”
