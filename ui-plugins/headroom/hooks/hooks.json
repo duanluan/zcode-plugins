@@ -1,5 +1,5 @@
 {
-  "description": "会话启动或恢复时确保 Headroom 压缩代理在运行（恢复旧会话的匹配值是 resume，只挂 startup 会在重启电脑后打开应用时漏掉）：已监听则跳过，未装 headroom 则静默跳过，否则后台拉起（上游默认 GLM open.bigmodel.cn）；省电自动切换开启时同时拉起电源监视器。生命周期动作带跨进程锁，应用启动时多个会话连发钩子不会重复拉起。跨平台双入口（每个平台恰好一个可用，另一个无害失败）：/bin/sh 跑 runtime.cmd 兼容 POSIX（无需预装 node：找 PATH→nvm/常见位置→ZCode 自带运行时）；runtime.cmd 直指走 Windows cmd。环境变量可覆盖：HEADROOM_PROXY_PORT / HEADROOM_PROXY_AUTOSTART=0 / HEADROOM_UPSTREAM_ANTHROPIC / HEADROOM_UPSTREAM_OPENAI / HEADROOM_KOMPRESS_BACKEND / HEADROOM_POWER_SAVE_CPU=battery|saver|off（持久配置走 ~/.zcode/headroom.json）。",
+  "description": "会话启动或恢复时确保 Headroom 压缩代理在运行（恢复旧会话的匹配值是 resume，只挂 startup 会在重启电脑后打开应用时漏掉）：已监听则跳过，未装 headroom 则静默跳过，否则后台拉起（上游默认 GLM open.bigmodel.cn）；省电自动切换开启时同时拉起电源监视器。顺便对账供应商登记，结果写进 hr-reconcile-notice.json 交给界面提示，不再往会话上下文里塞文字。生命周期动作带跨进程锁，应用启动时多个会话连发钩子不会重复拉起。跨平台双入口（每个平台恰好一个可用，另一个无害失败）：/bin/sh 跑 runtime.cmd 兼容 POSIX（无需预装 node：找 PATH→nvm/常见位置→ZCode 自带运行时）；runtime.cmd 直指走 Windows cmd。环境变量可覆盖：HEADROOM_PROXY_PORT / HEADROOM_PROXY_AUTOSTART=0 / HEADROOM_UPSTREAM_ANTHROPIC / HEADROOM_UPSTREAM_OPENAI / HEADROOM_KOMPRESS_BACKEND / HEADROOM_POWER_SAVE_CPU=battery|saver|off（持久配置走 ~/.zcode/headroom.json）。",
   "hooks": {
     "SessionStart": [
       {
@@ -25,27 +25,6 @@
             ],
             "timeoutMs": 30000,
             "statusMessage": "Headroom: 检查压缩代理…"
-          },
-          {
-            "type": "process",
-            "command": "/bin/sh",
-            "args": [
-              "${ZCODE_PLUGIN_ROOT}/hooks/runtime.cmd",
-              "${ZCODE_PLUGIN_ROOT}/hooks/hr-notice.mjs"
-            ],
-            "timeoutMs": 10000,
-            "statusMessage": "Headroom: 汇总供应商登记结果…"
-          },
-          {
-            "type": "process",
-            "command": "cmd.exe",
-            "args": [
-              "/c",
-              "${ZCODE_PLUGIN_ROOT}\\hooks\\runtime-win.cmd",
-              "${ZCODE_PLUGIN_ROOT}\\hooks\\hr-notice.mjs"
-            ],
-            "timeoutMs": 10000,
-            "statusMessage": "Headroom: 汇总供应商登记结果…"
           }
         ]
       }

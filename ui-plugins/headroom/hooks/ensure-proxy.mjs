@@ -16,11 +16,12 @@
 import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { homedir, platform } from 'node:os';
+import net from 'node:net';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
-import { acquireLifecycleLock } from './headroom-lib.mjs';
+import { acquireLifecycleLock, writeFileAtomic } from './headroom-lib.mjs';
 
 const args = process.argv.slice(2);
 const action = args[0] || 'ensure';
@@ -61,6 +62,54 @@ process.on('SIGINT', () => { void shutdown(); });
 // 只跑 multi 的 stop 会让旧实例漏网、路由器起不来。配置路径跟随 HR_HEADROOM_CONFIG，
 // 与 hr-multi 保持同一视图（自测时不误碰真机）
 {
+  // 自愈：清掉指向死端口的 chainTarget。zcode-pro 的代理链转发器（1873x 段）
+  // 随它的进程退出而死，但写进本文件的 chainTarget 没人清的话，实例会把请求
+  // 发到死端口——所有经 8787 的供应商全部 502，原生 ZCode 也一样断。
+  // zcode-pro 正常退出时自己会清；这里兜底崩溃/被 kill -9 的情况：
+  // 每次会话启动（本钩子）检查一遍，端口不通就摘掉该字段，实例按真实上游重建
+  if (['ensure', 'start', 'restart'].includes(action)) {
+    try {
+      const cfgPath0 = process.env.HR_HEADROOM_CONFIG || path.join(homedir(), '.zcode', 'headroom.json');
+      const doc = JSON.parse(readFileSync(cfgPath0, 'utf8'));
+      const stale = (Array.isArray(doc.providers) ? doc.providers : [])
+        .filter((p) => p && typeof p.chainTarget === 'string' && /^http:\/\/127\.0\.0\.1:(\d{4,5})\/?$/i.test(p.chainTarget.trim()));
+      if (stale.length) {
+        const portAlive = (port) => new Promise((resolve) => {
+          const s = net.connect({ port, host: '127.0.0.1', timeout: 400 });
+          s.once('connect', () => { s.destroy(); resolve(true); });
+          s.once('error', () => resolve(false));
+          s.once('timeout', () => { s.destroy(); resolve(false); });
+        });
+        const dead = [];
+        for (const p of stale) {
+          const port = Number(/^http:\/\/127\.0\.0\.1:(\d{4,5})/i.exec(p.chainTarget.trim())[1]);
+          if (!(await portAlive(port))) dead.push(p); // eslint-disable-line no-await-in-loop
+        }
+        if (dead.length) {
+          // 写前必须重读：上面探测每个端口最多等 400ms，期间 helper 的链对齐、
+          // hr-multi 的分组、hr-reconcile 的登记都可能刚写过 headroom.json。
+          // 拿开头那份旧文档整份写回，会把别人刚写的 chainTarget / 登记一并抹掉。
+          // 重读后只删确认死掉的 id 的 chainTarget，其余字段以最新为准
+          const fresh = JSON.parse(readFileSync(cfgPath0, 'utf8'));
+          const names = [];
+          const deadIds = new Set(dead.map((p) => p.id));
+          for (const p of (Array.isArray(fresh.providers) ? fresh.providers : [])) {
+            if (p && typeof p.id === 'string' && deadIds.has(p.id) && typeof p.chainTarget === 'string') {
+              delete p.chainTarget;
+              names.push(p.name || p.id);
+            }
+          }
+          if (names.length) {
+            writeFileAtomic(cfgPath0, JSON.stringify(fresh, null, 2) + '\n');
+            console.error(`headroom: ${names.join('、')} 的代理链出口已失效（转发端口不在监听），已还原为直连上游；下次启动 zcode-pro 会自动重新接入`);
+          }
+        }
+      }
+    } catch (err) {
+      console.error(`headroom: chainTarget 自愈检查失败（不影响代理）：${err?.message || err}`);
+    }
+  }
+
   // 先对账再判定：界面换了 key、或供应商接了路由却没登记时，先补齐/更新 providers，
   // 否则下面的 hasProviders 会按旧配置判定，路由器继续按旧哈希 502（且新补的条目
   // 会让 hasProviders 从 false 变 true，必须在对账之后重读配置）
@@ -70,7 +119,10 @@ process.on('SIGINT', () => { void shutdown(); });
       const r = reconcileAndNotify();
       // 走 stderr：本进程 stdout 是人读状态行，也可能被 SessionStart 钩子当 JSON 解析
       if (r.fixed.length) {
-        const names = r.fixed.map((x) => `${x.name}（${x.action === 'key' ? '更新密钥' : '补登记'}）`).join('、');
+        // 对账的动作有三种：key = 更新密钥，rename = 登记里的名称跟着 ZCode 改名，
+        // removed = 供应商在 ZCode 里被删、登记跟着删。以前除了 key 都写成“补登记”
+        const ACTION_LABEL = { key: '更新密钥', rename: '同步名称', removed: '删除登记' };
+        const names = r.fixed.map((x) => `${x.name}（${ACTION_LABEL[x.action] || '补登记'}）`).join('、');
         console.error(`headroom: 已自动同步供应商登记：${names}`);
       }
       if (r.pending.length) {
