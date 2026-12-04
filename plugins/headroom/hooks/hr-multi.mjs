@@ -338,6 +338,10 @@ async function doEnsure() {
     if (pl.proxy) proxyArgs.push('--http-proxy', pl.proxy);
     const backend = cfg.kompressBackend;
     if (backend && backend !== 'auto') env.HEADROOM_KOMPRESS_BACKEND = backend;
+    // 模型缓存失效时实例会现场下载：默认走 hf-mirror 镜像并禁 xet（与
+    // headroom-lib 的 proxyStart 同款兜底；已显式设置的不覆盖）
+    if (!env.HF_ENDPOINT) env.HF_ENDPOINT = 'https://hf-mirror.com';
+    if (env.HF_HUB_DISABLE_XET === undefined) env.HF_HUB_DISABLE_XET = '1';
     try {
       const logFd = openSync(logFile(), 'a');
       let child;
