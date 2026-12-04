@@ -71,6 +71,31 @@ nohup headroom proxy --port 8787 >> ~/.zcode-headroom-proxy.log 2>&1 &
 - 用户给了 `--upstream-anthropic` 时替换 env；给了 `--port` 时同步替换
 - 也可用官方命令起代理并打印 ZCode 配置（不重复起代理）：`headroom wrap zcode --no-proxy --port 8787`
 
+### 预热 Kompress 压缩模型（网络受限环境必做）
+
+Kompress 模型（`chopratejas/kompress-v2-base`；PyTorch 回退路径还要 `answerdotai/ModernBERT-base` 的**权重文件**）是**延迟加载**的——首个请求才触发下载/加载。网络不通或缓存读不到时，请求会无限卡死，表现为 **ZCode 发消息一直转圈、模型设置一直加载中**。国内 Windows 环境实测踩过三个坑，按此处理：
+
+1. **用镜像下载**（HuggingFace 直连国内时好时坏；规则同 headroom 本体安装走清华 pip 源——国内网络就近取）：
+   首选 `https://hf-mirror.com`，备用 `https://aifasthub.com`；国产模型也可以用 ModelScope（`https://modelscope.cn`，`pip install modelscope` 后 `modelscope download --model <名>`）。工具链统一认环境变量，设置一次全部生效：
+   ```bash
+   export HF_ENDPOINT=https://hf-mirror.com        # PowerShell: $env:HF_ENDPOINT = "https://hf-mirror.com"
+   export HF_HUB_DISABLE_XET=1                      # 必加：xet 后端实测会内存崩溃中断下载
+   ```
+2. **补全下载**（`huggingface_hub.snapshot_download` 或 `hf download`，按文件模式取全，别只下一半）：
+   - `chopratejas/kompress-v2-base`：`onnx/*`（加载顺序：kompress-int8-wo.onnx → kompress-fp32.onnx → kompress-int8.onnx，**第一个可用就停**）、`adapter/*`、config/tokenizer 系
+   - `answerdotai/ModernBERT-base`：`*.safetensors`、`*.bin`、`*.index.json`（**权重**——只有 config/tokenizer 的缓存是残缺的，回退路径必炸）
+   - headroom 按 **pinned revision**（不是 main 快照）查缓存，下载后确认文件落在 pinned 的 snapshot 目录里
+3. **缓存可读性校验（Windows 必做）**：huggingface_hub 在 Windows 上会建**符号链接**，没开符号链接权限的机器读不到——报错形态是“缓存里明明有文件却说 cannot find the requested files in the local cache”，然后转外网下载卡死。下载完把 snapshot 目录里的软链换成真实文件副本：
+   ```powershell
+   # 在 <HF缓存>\hub\models--<org>--<name>\snapshots 下逐文件：是 SymbolicLink 就读 Target 复制 blob 到原位
+   foreach ($f in Get-ChildItem <snapshots目录> -Recurse -File -Force) {
+     if ($f.LinkType -ne 'SymbolicLink') { continue }
+     $blob = [System.IO.Path]::GetFullPath((Join-Path $f.DirectoryName (@($f.Target)[0])))
+     Remove-Item $f.FullName -Force; [System.IO.File]::Copy($blob, $f.FullName, $true)
+   }
+   ```
+4. **验证**：`ensure-proxy.mjs restart` 后看 `~/.zcode-headroom-proxy.log`——`artifact prefetch complete` / `Kompress: DEFERRED` 表示缓存就绪；发一条真实请求后日志出 PERF 行（tok_saved）即加载成功。日志卡在 `Downloading Kompress … model` 或 `ONNX load failed` 就是还在踩上面三坑，回查 1–3。
+
 ## 第 3 步：验证代理
 
 ```bash
@@ -112,6 +137,8 @@ sleep 2; headroom doctor
 
 ## 第 6 步：汇报
 
+- **本次过程**：新装了什么（headroom 本体/依赖）、重新下载了什么（模型缓存文件与大小）、中途失败过几次及原因；只报“已就绪”不算完成汇报
+- **软链校验结果**（Windows）：第 2 步“预热”第 3 条做了没有、哪些文件换成了实体文件；没做要说明原因
 - 当前代理端口与上游地址、日志位置（`~/.zcode-headroom-proxy.log`）
 - 供应商接入状态三张清单（已接入 / 待接入 / 用户放弃）；直连厂商未接入的供应商（如 mimo、中转站）要点名提示"可用 /hr-join 接入压缩"
 - 节省查看：`/hr-status` 或 `headroom dashboard`（浏览器实时报表）
@@ -123,3 +150,4 @@ sleep 2; headroom doctor
 - **看不到节省数据**：检查聊天时选的模型是否属于自定义供应商（Base URL 127.0.0.1:8787），而不是自带“智谱”——自带供应商走内部直连，不经过代理
 - **起代理后 401/模型不存在**：检查 ZCode 供应商里 API Key 与模型 ID 是否和直连时一致；确认代理启动命令带了 `ANTHROPIC_TARGET_API_URL` 指向 `https://open.bigmodel.cn/api/anthropic`
 - **想让 ZCode 不经过代理**：模型设置里切回自带“智谱”供应商（或用 `headroom unwrap zcode` 清理官方 wrap 的持久化配置）
+- **发消息一直转圈 / 模型设置一直加载中 / 8787 请求全挂**：多半是 Kompress 模型加载卡死，拖住了整个压缩过程——按第 2 步“预热 Kompress 压缩模型”处理（镜像下载 + 补全文件 + 软链换实体）；临时恢复可给实例加 `--disable-kompress` 跳过 ML 压缩（只剩结构化压缩）
