@@ -52,7 +52,7 @@ headroom 压缩模型默认自动选最快设备（CUDA/MPS 显卡优先，回�
 
 ### 🪟 Windows
 
-1.2.0 起原生支持 Windows，无需 sh/Git Bash，钩子也**无需预装 Node.js**：经 `hooks/runtime.cmd` 跨平台启动器拉起，自动找可用运行时——PATH 里的 node → 常见安装位置（nvm/volta/conda/scoop 等）→ ZCode 自带运行时（ELECTRON_RUN_AS_NODE，桌面版自带、零依赖）。MCP 取回工具（`headroom mcp serve`）需 PATH 里有 node：缺失时该工具自动缺席，代理与压缩本体不受影响。Windows 侧的代理生命周期（detached 启动、taskkill 树杀 + 按端口兜底）、状态输出、电源监视器（`power-watch.mjs`）均为 node 原生实现，Linux/macOS 上入口内部仍委托原 `ensure-proxy.sh`，行为不变。headroom 本体装法：zcode-pro 面板一键安装（pip 通道），或手动 `py -m pip install "headroom-ai[all]"`；无 systemd，开机自启依赖会话启动钩子兜底（或自行设计划任务）。
+1.2.0 起原生支持 Windows，无需 sh/Git Bash，钩子也**无需预装 Node.js**：经 `hooks/runtime.cmd` 跨平台启动器拉起，自动找可用运行时——PATH 里的 node → 常见安装位置（nvm/volta/conda/scoop 等）→ ZCode 自带运行时（ELECTRON_RUN_AS_NODE，桌面版自带、零依赖）。MCP 取回工具（`headroom mcp serve`）需 PATH 里有 node：缺失时该工具自动缺席，代理与压缩本体不受影响。Windows 侧的代理生命周期（detached 启动、taskkill 树杀 + 按端口兜底）、状态输出、电源监视器（`power-watch.mjs`）均为 node 原生实现，Linux/macOS 上入口内部仍委托原 `ensure-proxy.sh`，行为不变。headroom 本体装法：zcode-pro 面板一键安装（pip 通道），或手动 `py -m pip install "headroom-ai[all]"`；无 systemd，开机自启依赖会话启动钩子兜底（或自行设计划任务）。**模型缓存注意**：Kompress 模型的 HuggingFace 缓存在 Windows 上可能建符号链接，无符号链接权限的机器读不到（症状：发消息一直转圈、日志报 ONNX load failed 后卡在下载模型）——按 `/hr-setup` 的“预热 Kompress 压缩模型”一节处理（镜像下载 + 软链换实体文件）。
 
 ### 📊 压缩记录面板（ZCode ≥ 3.15.1 桌面端）
 
@@ -60,4 +60,4 @@ headroom 压缩模型默认自动选最快设备（CUDA/MPS 显卡优先，回�
 
 ### 🔀 多供应商压缩路由（/hr-join）
 
-任意自定义供应商（中转站/官方，如 MiMo、聚合中转）都能接入压缩；没有现成供应商也能一键新建（GLM 场景自动复制官方模型清单）：`/hr-join` 从供应商配置自动读出上游地址与协议格式，记录映射后把它的 baseUrl 统一改为 `http://127.0.0.1:8787`；本地路由器按请求里的 **API key**（只存哈希）识别供应商，转给对应 headroom 实例压缩后把鉴权原样透传给真实上游。`/hr-join off` 随时还原原始 baseUrl。兼容边界：anthropic 格式任意上游可用；openai 格式需上游为 /v1 形态（GLM 官方 openai 接口是 /v4 形态，GLM 请用 anthropic 地址接入）。同一上游的多个供应商共享实例；不接入的供应商不受任何影响。
+任意自定义供应商（中转站/官方，如 MiMo、聚合中转）都能接入压缩；没有现成供应商也能一键新建（GLM 场景自动复制官方模型清单）：`/hr-join` 从供应商配置自动读出上游地址与协议格式，记录映射后把它的 baseUrl 统一改为 `http://127.0.0.1:8787`；本地路由器按请求里的 **API key**（只存哈希）识别供应商，转给对应 headroom 实例压缩后把鉴权原样透传给真实上游。接入前会先对上游做一次不带 key 的预检（域名能否解析、接口有无应答），预检未通过（退出码 1）的地址不会写入配置，有警告时先向用户确认。`/hr-join off` 随时还原原始 baseUrl。兼容边界：anthropic 格式任意上游可用；openai 格式需上游为 /v1 形态（GLM 官方 openai 接口是 /v4 形态，GLM 请用 anthropic 地址接入）。同一上游的多个供应商共享实例；不接入的供应商不受任何影响。
