@@ -18,9 +18,9 @@ allowed-tools: Bash(node:*), Bash(python3:*), Bash(curl:*), Read(~/.zcode/*), Re
 1. **读当前状态**：
 
 ```bash
-node ~/.zcode/cli/plugins/cache/duanluan-zcode-plugins/headroom/*/hooks/hr-multi.mjs status
+node <插件目录>/hooks/hr-multi.mjs status
 ```
-（输出 `legacy` = 还没接入过任何供应商，走旧单实例代理。）
+（`<插件目录>` 指本命令文件所在目录的上一级，即插件缓存目录里当前版本那一层，例如 `~/.zcode/cli/plugins/cache/duanluan-zcode-plugins/headroom/<版本>`，下文所有 `<插件目录>` 同义。不要写成 `headroom/*/`：旧版本会留在缓存里，通配符会同时匹配到好几份 hr-multi.mjs（本机实测 12 个缓存版本、9 份脚本），实际跑的是哪一份不确定。输出 `legacy` = 还没接入过任何供应商，走旧单实例代理。）
 
 2. **读 ZCode 供应商配置（两个文件都要读）**：
    - `~/.zcode/v2/config.json` 的 `provider` 映射：普通自定义供应商（id 不以 `builtin:` 开头）的定义——名称、`options.baseURL`、`options.apiKey`、models
@@ -35,7 +35,19 @@ node ~/.zcode/cli/plugins/cache/duanluan-zcode-plugins/headroom/*/hooks/hr-multi
    - GLM 官方 `/api/paas/v4` → 标注"openai 不兼容，建议用 anthropic 地址接入"，需用户确认
    - 拿不准 → 问用户该上游是 Anthropic Messages 还是 OpenAI Chat Completions 协议
 
-4. **用户选定后**，用 python3 做三件事（对每个选中的供应商）：
+4. **接入前预检**（写任何配置之前必须做）：2026-12-05 实测，上游地址手滑多打一个字母的供应商照样被接入，还被报成“已到达上游”——压缩实例自己连不上上游时回的 502 被当成了上游的应答。先让命令不带 key 检查一遍上游：
+
+```bash
+node <插件目录>/hooks/hr-multi.mjs preflight <供应商id>
+```
+   （上游还没有对应供应商时直接传地址：`preflight https://xxx/v1`；地址本身看不出格式时加第二个参数 `anthropic` 或 `openai`。不带 key 是有意的——写错的域名万一被别人注册，带着 key 去验证就把 key 送出去了。）
+   - 退出码 0：域名解析得到、接口有正常的 HTTP 应答（401、403 都说明地址活着），继续下一步；输出里的状态码照实告诉用户
+   - 退出码 1：域名不存在、域名解析超时，或地址不是合法的 URL。停下，把预检输出原文告诉用户，请对方核对上游地址；拿到新地址后重新预检，通过之前不写任何配置。写的是“解析超时”时，地址确认没写错就过一会儿再预检一次
+   - 退出码 2：有警告或没法判断——本机 DNS 或网络不通、接口连不上、上游自己回 5xx（地址活着但服务在报错）、接口回的是网页或跳转（域名可能被别人注册或停放）、路径回 404 或 405、找不到这个供应商（输出里会说明是登记文件读不出来、不是合法 JSON，还是登记里有这条但没写 upstream）、地址指向路由器自己；预检自己出错时也是 2，输出里写明“预检自己出错了”。停下，把输出原文告诉用户，由用户决定是否继续
+   - 输出里写明“经代理能连上”：本地直连不通，是经环境里的 HTTP(S)_PROXY 连上的，实例要经同一个代理出网才连得上，接入后第 7 步的实测必须做
+   - 登记里带 `chainTarget`（经 zcode-pro 代理链出网）的供应商，预检只能查到上游地址本身，查不到代理链的实际出口，同样以第 7 步的实测为准
+
+5. **用户选定后**，用 python3 做三件事（对每个选中的供应商）：
    - 冲突检查：`sha256(apiKey)` 不得与 `~/.zcode/headroom.json` providers 里已有的 keyHash 重复，重复则停止并说明
    - 改动前备份到**被改文件的同目录**：`~/.zcode/v2/config.json.hr-join.bak`、`~/.zcode/v2/provider_config.json.hr-join.bak`（每次接入刷新；改哪个文件就必须有哪个文件的备份，改完用 `ls` 确认备份真的写出来了）
    - `~/.zcode/headroom.json` 追加：`{"id": 供应商id, "name": 名称, "upstream": 原 baseURL, "format": 判定格式, "keyHash": sha256(apiKey), "origBaseURL": 原 baseURL}`（保留该文件其他键。写入必须先写 `~/.zcode/headroom.json.<pid>.tmp` 临时文件再 `os.replace` 改名，不能 `open('w')` 直接截断重写——这文件同时被插件钩子与 zcode-pro 面板读改写，写一半被中断会把 providers 路由表整个弄丢）
@@ -43,7 +55,7 @@ node ~/.zcode/cli/plugins/cache/duanluan-zcode-plugins/headroom/*/hooks/hr-multi
    - 把该供应商的 baseUrl 改为 `http://127.0.0.1:8787`，**落点按类型**：普通自定义供应商改 config.json 的 `options.baseURL`；模板供应商改 provider_config.json 里对应 providerRules 条目的 `config.api.baseUrl`（其余字段一律不动）
    - 模板供应商的 providerRules 条目**同时补写 `config.api.type`**（format 为 anthropic → anthropic-messages，format 为 openai → openai-chat-completions）：地址改成 127.0.0.1:8787 后不再带协议线索，下游按地址推断协议的代码（zcode-pro 面板的供应商列表、视觉代理的请求端点等）会失效，必须有显式类型
 
-5. **若是首次接入（此前 status 输出 legacy）**：先停旧单实例再让路由器接管 8787：
+6. **若是首次接入（此前 status 输出 legacy）**：先停旧单实例再让路由器接管 8787：
 
 ```bash
 node <插件目录>/hooks/ensure-proxy.mjs stop
@@ -52,7 +64,7 @@ node <插件目录>/hooks/hr-multi.mjs ensure
 
 （非首次直接 `hr-multi.mjs ensure`：路由器按请求读配置，追加供应商无需重启即可路由。）
 
-6. **验证**（key 用该供应商的真实 key，证明"路由 → 实例 → 真实上游"全通）。key 不要写进命令行参数（ps 可见），也不要 echo/cat 回显出来：由 python3 从配置读 key、经 stdin 的 config 行喂给 `curl --config -`，全程不打印：
+7. **验证**（key 用该供应商的真实 key，证明"路由 → 实例 → 真实上游"全通）。key 不要写进命令行参数（ps 可见），也不要 echo/cat 回显出来：由 python3 从配置读 key、经 stdin 的 config 行喂给 `curl --config -`，全程不打印：
    - anthropic 格式（`<供应商id>` 换成实际 id）：
 
 ```bash
@@ -79,8 +91,30 @@ PY
 ```
 
    - openai 格式：同上打 `/v1/chat/completions`，python3 最后一行换成 `print('header = "Authorization: Bearer %s"' % key.replace('\\', r'\\\\').replace('"', r'\"'))`（同样要做转义）
-   - 期望：上游真实应答（200 或上游自身报错均可，说明已到达上游）；502 + "未接入 headroom 压缩路由" = key 路由没配上，检查 keyHash
-7. **告知用户**：重启 ZCode（或新开会话）后该供应商走压缩；`/hr-join off <名称>` 随时还原。
+   - 怎么读结果（分两层）：
+     - 200，或上游自己返回的 4xx/5xx（应答体是上游的报错，例如 key 无效、余额不足、模型不存在）= 已到达上游，接入成功。上游侧的防护拦掉的 403 也说明地址是活的
+     - 502 一律不算到达上游：压缩实例自己连不上上游时回的也是 502，应答体是固定的通用报错（`An error occurred while processing your request`），和上游网关的 502 光看应答分不出来——2026-12-05 就是这样把一个域名不存在的供应商报成了“已接通”。拿到 502 先看应答体：
+       - 是路由器的 JSON：`该 API key 未接入 headroom 压缩路由` = key 路由没配上，检查 keyHash；`压缩实例（127.0.0.1:端口）不可达` = 实例没起来，跑 `hr-multi.mjs ensure`
+       - 不是路由器的 JSON：去实例日志里看刚才这条请求停在哪一步（`<实例端口>` 取自 `hr-multi.mjs status` 输出里的 instance 行）：
+
+```bash
+python3 - <<'PY'
+import os
+port = <实例端口>
+path = os.path.expanduser('~/.headroom/logs/proxy-%d.log' % port)
+with open(path, errors='replace') as fh:
+    tail = fh.readlines()[-80:]
+for ln in tail:
+    if 'headers=' in ln:
+        continue  # 请求头那行带着 key 的片段，不打印
+    if any(k in ln for k in ('UPSTREAM_ERROR', 'Request failed', 'Name or service not known', 'ConnectError', 'Connection refused', 'proxy_inbound_response')):
+        print(ln.rstrip()[:400])
+PY
+```
+
+         - 出现 `UPSTREAM_ERROR status=…` = 上游给了应答（哪怕上游网关自己回的也是 502，也算到达）
+         - 出现 `Request failed`、`Name or service not known`、`ConnectError`、`Connection refused`，后面跟着 `proxy_inbound_response … status=502` = 根本没连上上游，接入失败。向用户报告“未到达上游”并附上这几行日志，不要报成已接通
+8. **告知用户**：重启 ZCode（或新开会话）后该供应商走压缩；`/hr-join off <名称>` 随时还原。
 
 ## 自动创建供应商（想接入的上游还没有对应供应商时）
 
@@ -94,11 +128,12 @@ PY
 
 步骤（python3 改 `~/.zcode/v2/config.json`，先备份为 config.json.hr-join.bak，id 用 uuid4）：
 1. 向用户确认：显示名、上游 URL、协议格式、API key、要添加的模型 id 清单
-2. **GLM 一键场景**（用户说"接 GLM/智谱压缩"）：上游 `https://open.bigmodel.cn/api/anthropic`、kind=anthropic、模型清单**整体复制 `provider["builtin:bigmodel"].models`**（自带 reasoning/limit 卡片），只让用户给 key 和名称
-3. 其他上游：模型按用户给的 id 清单建最小卡 `{ "name": id }`（limits 等卡片可后续界面补全）
-4. 注册映射到 ~/.zcode/headroom.json：`upstream` = 真实上游、`origBaseURL` = 真实上游（这样 `/hr-join off` 会把它还原成**直连供应商**而不是删除；用户想删供应商去界面删）
-5. 让新供应商在界面可见（改 `~/.zcode/v2/provider_config.json`，先备份）：把新 id 追加进 `config.providerOrder`，并在 `providerConfigRules.providerRules` 补一条——providerId、providerName、`config.access.apiKey`、`config.api.baseUrl` = http://127.0.0.1:8787、`config.api.type` 按 kind 映射（anthropic → anthropic-messages，openai-compatible → openai-chat-completions）、personalModelIds / modelOrder 填模型清单。改完用户界面仍看不到的话，回退界面手建
-6. `hr-multi.mjs ensure`（首次接入先 `ensure-proxy.mjs stop`）→ 按无参流程第 6 步的验证方式实测一条消息 → 告知重启 ZCode 生效
+2. 写任何配置之前先预检上游地址：`node <插件目录>/hooks/hr-multi.mjs preflight <上游 URL> <协议格式>`（协议格式就是上一步确认的 anthropic 或 openai）。退出码不是 0 就停下，把预检输出原文告诉用户，用户核对并给出新地址后重新预检；退出码含义见无参流程第 4 步
+3. **GLM 一键场景**（用户说"接 GLM/智谱压缩"）：上游 `https://open.bigmodel.cn/api/anthropic`、kind=anthropic、模型清单**整体复制 `provider["builtin:bigmodel"].models`**（自带 reasoning/limit 卡片），只让用户给 key 和名称
+4. 其他上游：模型按用户给的 id 清单建最小卡 `{ "name": id }`（limits 等卡片可后续界面补全）
+5. 注册映射到 ~/.zcode/headroom.json：`upstream` = 真实上游、`origBaseURL` = 真实上游（这样 `/hr-join off` 会把它还原成**直连供应商**而不是删除；用户想删供应商去界面删）
+6. 让新供应商在界面可见（改 `~/.zcode/v2/provider_config.json`，先备份）：把新 id 追加进 `config.providerOrder`，并在 `providerConfigRules.providerRules` 补一条——providerId、providerName、`config.access.apiKey`、`config.api.baseUrl` = http://127.0.0.1:8787、`config.api.type` 按 kind 映射（anthropic → anthropic-messages，openai-compatible → openai-chat-completions）、personalModelIds / modelOrder 填模型清单。改完用户界面仍看不到的话，回退界面手建
+7. `hr-multi.mjs ensure`（首次接入先 `ensure-proxy.mjs stop`）→ 按无参流程第 7 步的验证方式实测一条消息 → 告知重启 ZCode 生效
 
 ## /hr-join list
 

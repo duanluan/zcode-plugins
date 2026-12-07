@@ -9,6 +9,7 @@
 //   hr-multi.mjs ensure    确保路由器与全部实例在跑（providers 未配置时输出 legacy 并退出码 3）
 //   hr-multi.mjs stop      停路由器与全部实例
 //   hr-multi.mjs status    列出映射与端口状态
+//   hr-multi.mjs preflight <供应商id|上游地址> [anthropic|openai]   接入前检查上游：域名能否解析、接口有无应答（不带 key）
 //   hr-multi.mjs --serve   路由器进程入口（由 ensure 拉起，不手动调用）
 // 环境变量：HR_HEADROOM_CONFIG 覆盖配置文件路径（自测用）。
 //
@@ -20,7 +21,10 @@
 import { spawn, execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import http from 'node:http';
+import https from 'node:https';
 import net from 'node:net';
+import tls from 'node:tls';
+import { promises as dns } from 'node:dns';
 import { closeSync, existsSync, openSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -338,6 +342,10 @@ async function doEnsure() {
     if (pl.proxy) proxyArgs.push('--http-proxy', pl.proxy);
     const backend = cfg.kompressBackend;
     if (backend && backend !== 'auto') env.HEADROOM_KOMPRESS_BACKEND = backend;
+    // 模型缓存失效时实例会现场下载：默认走 hf-mirror 镜像并禁 xet（与
+    // headroom-lib 的 proxyStart 同款兜底；已显式设置的不覆盖）
+    if (!env.HF_ENDPOINT) env.HF_ENDPOINT = 'https://hf-mirror.com';
+    if (env.HF_HUB_DISABLE_XET === undefined) env.HF_HUB_DISABLE_XET = '1';
     try {
       const logFd = openSync(logFile(), 'a');
       let child;
@@ -572,6 +580,402 @@ async function doStatus() {
   return 0;
 }
 
+// —— preflight：接入前检查上游 ——
+// 2026-12-05 实测踩坑：供应商地址手滑多打一个字母（api.openkodo.devc），域名根本不存在，
+// 照样被 /hr-join 接入，还被报成“已到达上游”。压缩实例连不上上游时自己回 502，应答体是
+// 固定的通用报错，光看状态码和应答体分不出它和上游的报错。这里在写入任何配置之前先做
+// 两步不带 key 的检查：
+//   1) 域名解析：解析不了就停（退出码 1），地址多半拼错了。其中等满上限被掐断的那种
+//      说的是“解析超时”，不说成“域名不存在”：不存在的域名第一次查有时十几秒才回
+//      “不存在”，解析得慢的真域名也会超时
+//   2) 接口探测：按格式打一次不带鉴权的请求。401、403 这些说明地址活着，算通过；上游自己
+//      回 5xx、应答是跳转或网页（域名被别人注册、停放的样子）、已知格式的路径回 404、405，
+//      只记警告（退出码 2）；连不上、超时同样记警告
+// 不带 key 是有意的：写错的域名万一被别人注册，带着 key 去验证就把 key 送出去了。
+// 只能经代理出网的上游不算失败：登记里带 proxy、或环境里有 HTTP(S)_PROXY 时，本地
+// 直连不通就经同一个代理再试一次。登记里带 chainTarget（经 zcode-pro 代理链出网）的
+// 上游，预检只能查到上游地址本身，查不到代理链的实际出口，那种情况以接入后带 key
+// 的实测为准
+const PREFLIGHT_TIMEOUT_MS = 8000;
+// 等满上面的上限还没回答时 resolveHost 给的错误带这个 code：这次查询没有结论，
+// 判定流程据此不说“域名不存在”
+const RESOLVE_TIMEOUT = 'RESOLVE_TIMEOUT';
+// 目标域名解析失败时拿它对照：对照域名也解析不了，说明本机 DNS 或网络不通，
+// 不能断定目标域名不存在
+const DNS_CONTROL_HOST = 'example.com';
+const FORMAT_LABEL = { anthropic: 'anthropic 格式', openai: 'openai 格式' };
+
+// 探测落点与实例的真实请求一致：headroom 先去掉上游结尾的 / 和 /v1（headroom
+// providers/registry.py 的 _normalize_api_url，anthropic、openai 两个目标都过它），再接上
+// /v1/messages 或 /v1/chat/completions（2026-12-05 按实例日志核对：上游
+// .../provider/v1 → .../provider/v1/chat/completions，登记为 chainTarget 的
+// 127.0.0.1:18732 → /v1/chat/completions）。地址结尾写错会以 404 现形；格式拿不准时只探测
+// 地址本身
+function probeTarget(upstream, format) {
+  const base = String(upstream || '').trim().replace(/\/+$/, '');
+  const suffix = format === 'anthropic' ? '/v1/messages' : format === 'openai' ? '/v1/chat/completions' : '';
+  const root = suffix ? base.replace(/\/v1$/i, '') : base;
+  return { url: new URL(root + suffix), method: suffix ? 'POST' : 'GET', format };
+}
+
+// 格式判定：先认显式声明的类型（登记里的 format、providerRules 的 api.type、config.json
+// 的 kind），再按地址猜——含 anthropic 是 anthropic，以 /v1 结尾是 openai，其余留空
+function formatGuess(upstream, apiType) {
+  const t = String(apiType || '').toLowerCase();
+  if (t.includes('anthropic')) return 'anthropic';
+  if (t.includes('openai')) return 'openai';
+  const u = String(upstream || '');
+  return /anthropic/i.test(u) ? 'anthropic' : /\/v1\/?(\?.*)?$/.test(u) ? 'openai' : '';
+}
+
+// 供应商 id → 上游。已接入的供应商在 ZCode 里地址是 127.0.0.1:8787，真实上游只记在
+// headroom.json 的登记里，所以先查登记，再查 ZCode 供应商配置（还没接入的）。
+// 自测（HR_HEADROOM_CONFIG）时 ZCode 配置读测试目录，不碰真机
+function upstreamOfProvider(id, cfg) {
+  const hit = (Array.isArray(cfg.providers) ? cfg.providers : []).find((p) => p && p.id === id);
+  if (hit && hit.upstream) {
+    return { name: hit.name || id, upstream: String(hit.upstream), format: formatGuess(hit.upstream, hit.format), proxy: hit.proxy };
+  }
+  // 登记里有这条、却没有 upstream：接入没做完，照实说出来，别让它落到“找不到供应商”里
+  if (hit) return { broken: `登记里有 ${hit.name || id}（${id}），但没有 upstream 字段：这条登记没写完。核对 ${CONFIG}，补上真实上游再预检` };
+  const root = process.env.HR_HEADROOM_CONFIG
+    ? path.dirname(process.env.HR_HEADROOM_CONFIG)
+    : path.join((process.env.ZCODE_DATA_BASE_DIR || '').trim() || home, '.zcode');
+  // 文件不存在是正常情况（从没建过供应商）；存在却读不出来要记下来，否则“找不到供应商”这句话不可信
+  const unreadable = [];
+  const readJson = (file) => {
+    try { return JSON.parse(readFileSync(file, 'utf8')); } catch (e) {
+      if (e.code !== 'ENOENT') unreadable.push(path.basename(file));
+      return undefined;
+    }
+  };
+  const rule = ((readJson(path.join(root, 'v2', 'provider_config.json'))?.config?.providerConfigRules?.providerRules) || [])
+    .find((r) => r && r.providerId === id);
+  const prov = readJson(path.join(root, 'v2', 'config.json'))?.provider?.[id];
+  const baseURL = String(rule?.config?.api?.baseUrl || prov?.options?.baseURL || '').trim();
+  if (!baseURL) {
+    return unreadable.length ? { missing: true, note: `ZCode 供应商配置有读不出来的文件：${unreadable.join('、')}` } : null;
+  }
+  return { name: rule?.providerName || prov?.name || id, upstream: baseURL, format: formatGuess(baseURL, rule?.config?.api?.type || prov?.kind), proxy: '' };
+}
+
+// 解析域名。getaddrinfo 卡住时要等系统解析超时（十几秒），这里统一设上限。超时的那次
+// 没有拿到回答：对照域名也解析不了时降成警告；对照域名能解析时仍然停下，但判定流程
+// 说的是“解析超时”而不是“域名不存在”。waitMs 自测时改成 0 毫秒
+export function resolveHost(host, waitMs = PREFLIGHT_TIMEOUT_MS) {
+  if (net.isIP(host)) return Promise.resolve({ address: host });
+  let timer;
+  const lookup = dns.lookup(host).then((r) => ({ address: r.address }), (e) => ({ error: e }));
+  const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve({ error: Object.assign(new Error('解析超时'), { code: RESOLVE_TIMEOUT }) }), waitMs); });
+  return Promise.race([lookup, timeout]).finally(() => clearTimeout(timer));
+}
+
+// 实例的出口代理：登记里带 proxy 时用它，否则沿用进程环境里的 HTTP(S)_PROXY（与 headroom
+// 实例的默认行为一致）。只认 http:// 形式的代理——socks 代理 Node 原生客户端走不了，
+// 按没有代理处理。NO_PROXY 点名的目标按主机名匹配，点到了就照实判定为没有代理
+function egressProxy(registryProxy, target) {
+  const registered = typeof registryProxy === 'string' ? registryProxy.trim() : '';
+  if (registered) return /^http:\/\//i.test(registered) ? registered : '';
+  const host = target.hostname.toLowerCase();
+  const noProxy = String(process.env.NO_PROXY || process.env.no_proxy || '').trim().toLowerCase();
+  if (noProxy === '*') return '';
+  const bypassed = noProxy.split(',').map((s) => s.trim()).filter(Boolean)
+    .some((s) => (s[0] === '.' ? host.endsWith(s) || host === s.slice(1) : host === s || host.endsWith(`.${s}`)));
+  if (bypassed) return '';
+  const keys = target.protocol === 'https:' ? ['HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy'] : ['HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy'];
+  for (const k of keys) {
+    const v = String(process.env[k] || '').trim();
+    if (/^http:\/\//i.test(v)) return v;
+  }
+  return '';
+}
+
+// 代理地址可能带账号密码，输出时只留协议和主机端口
+function proxyLabel(proxy) {
+  try { const u = new URL(proxy); return `${u.protocol}//${u.host}`; } catch { return '（地址不合法）'; }
+}
+
+// 错误的文字。Node 22 起 IPv4、IPv6 全试过才失败时报的是 AggregateError：message 是空的，
+// 真正的原因在 errors 里，得展开，否则输出里只有一个空字符串
+function errText(e) {
+  const one = (x) => (x && (x.message || x.code) ? String(x.message || x.code) : '');
+  const all = [one(e), ...(e && Array.isArray(e.errors) ? e.errors.map(one) : [])].filter(Boolean);
+  return [...new Set(all)].join('；') || String(e);
+}
+
+// 输出里出现的上游地址去掉可能带着的账号密码。密码里没转码的 @ 也在去掉的范围里：
+// 地址解析以最后一个 @ 为准，中间的 @ 属于密码。问号后面的查询串和 # 后面的片段也不打印：
+// 有的服务把 key 写在地址的查询串里（api_key= 这种），探测照原地址发，输出只留到路径
+function safeUrl(text) {
+  return String(text).replace(/\/\/[^/]*@/, '//***@').replace(/[?#].*$/, '');
+}
+
+// 经 HTTP 代理验证到“连得上”为止：CONNECT 建隧道，https 目标再完成 TLS 握手。
+// 不发业务请求，所以这条路径只报连上或没连上，没有状态码
+function connectViaProxy(proxyUrl, host, port, secure) {
+  let px;
+  try { px = new URL(proxyUrl); } catch { return Promise.resolve({ ok: false, error: new Error('代理地址不是合法的 URL') }); }
+  return new Promise((resolve) => {
+    let settled = false;
+    let buf = '';
+    let upgraded = null;
+    const finish = (r) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (upgraded) upgraded.destroy();
+      socket.destroy();
+      resolve(r);
+    };
+    const socket = net.connect({ host: px.hostname, port: Number(px.port) || 80 });
+    const timer = setTimeout(() => finish({ ok: false, error: new Error('经代理连接超时') }), PREFLIGHT_TIMEOUT_MS);
+    socket.on('error', (e) => finish({ ok: false, error: e }));
+    socket.once('connect', () => {
+      const cred = px.username ? Buffer.from(`${decodeURIComponent(px.username)}:${decodeURIComponent(px.password)}`).toString('base64') : '';
+      socket.write(`CONNECT ${host}:${port} HTTP/1.1\r\nHost: ${host}:${port}\r\n${cred ? `Proxy-Authorization: Basic ${cred}\r\n` : ''}\r\n`);
+    });
+    socket.on('data', (chunk) => {
+      buf += chunk.toString('latin1');
+      if (!buf.includes('\r\n\r\n')) return;
+      socket.pause();
+      const status = Number((/^HTTP\/\S+\s+(\d{3})/.exec(buf) || [])[1]);
+      if (!(status >= 200 && status < 300)) { finish({ ok: false, error: new Error(`代理对 CONNECT 回了 ${status || '认不出的应答'}`) }); return; }
+      if (!secure) { finish({ ok: true }); return; }
+      // TLS 握手按正常证书校验，不放开（这里只判断连不连得上）
+      upgraded = tls.connect({ socket, servername: net.isIP(host) ? '' : host });
+      upgraded.on('secureConnect', () => finish({ ok: true }));
+      upgraded.on('error', (e) => finish({ ok: false, error: e }));
+    });
+  });
+}
+
+// 不带鉴权的探测请求：不跟随跳转、不重试，收到应答头就算有应答（不等应答体，对面
+// 挂着不结束也拖不住），整次请求限时。User-Agent 用实名：个别上游的防护会拦
+// Python-urllib 这类默认 UA（2026-12-05 在 OpenKodo 上实测回 403），被拦时的 403 同样
+// 说明地址是活的。应答体不读也不输出——地址写错时对面是谁的机器都不知道，它回的内容
+// 不该进到会话里
+function httpProbe(target) {
+  const mod = target.url.protocol === 'https:' ? https : http;
+  const body = target.method === 'POST' ? '{}' : '';
+  return new Promise((resolve) => {
+    let res = null;
+    let req = null;
+    let timer = null;
+    let settled = false;
+    const settle = (r) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (res) res.destroy(); else if (req) req.destroy();
+      resolve(r);
+    };
+    try {
+      req = mod.request({
+        host: target.url.hostname,
+        port: target.url.port || (target.url.protocol === 'https:' ? 443 : 80),
+        path: `${target.url.pathname}${target.url.search}`,
+        method: target.method,
+        agent: false,
+        headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body), 'user-agent': 'headroom-hr-multi-preflight', accept: 'application/json' },
+      }, (r) => {
+        res = r;
+        // 应答头一到就收尾并关连接：后面若再冒出 error 事件没人接会让进程直接崩，先挂一个空的
+        r.on('error', () => { /* 已收尾，后续错误不再关心 */ });
+        // 只取应答状态和内容类型；内容类型是对方给的字符串，去掉不可打印字符再截短
+        settle({
+          ok: true,
+          status: r.statusCode,
+          type: String(r.headers['content-type'] || '').replace(/[^\x20-\x7e]/g, '?').slice(0, 60),
+        });
+      });
+    } catch (e) {
+      resolve({ ok: false, error: e });
+      return;
+    }
+    timer = setTimeout(() => settle({ ok: false, error: new Error('连接或应答超时') }), PREFLIGHT_TIMEOUT_MS);
+    req.on('error', (e) => settle({ ok: false, error: e }));
+    req.end(body);
+  });
+}
+
+// 有 HTTP 应答、但不像一个能用的 API 接口的几种情况，返回给用户看的说明；正常的应答
+// 返回空串。格式已知时探测的是接口路径，回网页、跳转、404 都不对劲；格式未知时只探测
+// 地址本身，地址根上回个网页是正常的，只提醒跳转和 5xx
+function responseWarning(status, type, format) {
+  // 地址活着但服务在报错：配置写进去也用不了，先让用户知道
+  if (status >= 500) {
+    return `上游自己回了 ${status}：地址活着，但服务当前在报错`;
+  }
+  if (status >= 300 && status < 400) {
+    return `上游回的是跳转（HTTP ${status}）：实例不跟随跳转（headroom 转发用的 httpx 默认不跟），接入后多半失败。常见原因是该用 https 却写了 http，或地址多写、少写了一段路径`;
+  }
+  if (format && (status === 404 || status === 405)) {
+    return `上游对这个路径回 ${status}：核对地址结尾和格式（anthropic 格式请求打到 <上游>/v1/messages，openai 格式打到 <上游>/v1/chat/completions）`;
+  }
+  if (format && status >= 200 && status < 300 && type && !/json|event-stream/i.test(type)) {
+    return /html|xml/i.test(type)
+      ? `接口路径回的是 ${status} 的网页（${type}），不是 API 的应答：这个域名可能被别人注册了或停放着，不要接入`
+      : `接口路径回的是 ${status} 的 ${type}，不像 API 的应答：核对上游地址和格式`;
+  }
+  return '';
+}
+
+// 判定主流程。resolve / probe / tunnel 默认用真实实现，自测里换成假的，整个判定不碰网络
+// 也能跑一遍。返回 { code, lines }：0 通过；1 域名不存在或解析超时（不要写入任何配置）；
+// 2 有警告（把输出告诉用户，确认后再继续）。解析超时那一种多带 verdict（结论的说法）和
+// retry（叫人过一会儿重新预检），命令行入口用它们写最后一行
+export async function preflightCheck(target, deps = {}) {
+  const resolve = deps.resolve || resolveHost;
+  const probe = deps.probe || httpProbe;
+  const tunnel = deps.tunnel || connectViaProxy;
+  const proxy = deps.proxy || '';
+  const host = target.url.hostname;
+  const port = Number(target.url.port) || (target.url.protocol === 'https:' ? 443 : 80);
+  const secure = target.url.protocol === 'https:';
+  const lines = [];
+  // 本地不通时经代理再试一次：连上返回 0，没连上返回 null（由调用方决定结论）
+  const viaProxy = async (what) => {
+    const t = await tunnel(proxy, host, port, secure);
+    if (t.ok) {
+      lines.push(`${what}，但经代理 ${proxyLabel(proxy)} 能连上：接入后实例要经同一个代理出网才连得上（登记里的 proxy 或实例进程环境里的 HTTP(S)_PROXY）`);
+      return 0;
+    }
+    lines.push(`${what}，经代理 ${proxyLabel(proxy)} 也连不上：${errText(t.error)}`);
+    return null;
+  };
+  const res = await resolve(host);
+  if (res.error) {
+    lines.push(`  域名 ${host} 解析失败：${errText(res.error)}`);
+    if (proxy) {
+      const via = await viaProxy('  本地解析不了');
+      if (via !== null) return { code: via, lines };
+    }
+    const control = await resolve(DNS_CONTROL_HOST);
+    if (control.error) {
+      lines.push(`  对照域名 ${DNS_CONTROL_HOST} 也解析不了：本机 DNS 或网络不通，没法判断这个域名存不存在`);
+      return { code: 2, lines };
+    }
+    // 配了代理的那条说法不动：它本来就带着“多半”“除非”，还夹着代理本身连不连得上的情形
+    if (proxy) {
+      lines.push(`  对照域名 ${DNS_CONTROL_HOST} 解析正常，本机 DNS 没问题；这个域名多半不存在，除非上面显示的是代理本身连不上`);
+      return { code: 1, lines };
+    }
+    // 目标域名等满上限被掐断、对照域名却解析出来了：这次查询没有结论。不存在的域名
+    // 第一次查有时十几秒才回“不存在”，所以多半是拼错了；但解析得慢的真域名也落在这一条，
+    // 不能说成域名不存在。照旧停下，只把实际情况说出来
+    if (res.error && res.error.code === RESOLVE_TIMEOUT) {
+      lines.push(`  对照域名 ${DNS_CONTROL_HOST} 解析正常，本机 DNS 是通的，但 ${host} ${PREFLIGHT_TIMEOUT_MS / 1000} 秒内没有回答。不存在的域名有时要等十几秒才回“不存在”，先核对上游地址有没有拼错`);
+      return { code: 1, lines, verdict: '域名解析超时', retry: true };
+    }
+    lines.push(`  对照域名 ${DNS_CONTROL_HOST} 解析正常，本机 DNS 没问题——这个域名不存在，上游地址多半拼错了`);
+    return { code: 1, lines };
+  }
+  lines.push(`  域名 ${host} 解析成功：${res.address}`);
+  const r = await probe(target);
+  if (!r.ok) {
+    lines.push(`  接口没有应答：${target.method} ${target.url.pathname} → ${errText(r.error)}`);
+    const via = proxy ? await viaProxy('  直连不通') : null;
+    return { code: via === null ? 2 : via, lines };
+  }
+  lines.push(`  接口有应答：${target.method} ${target.url.pathname} → HTTP ${r.status}${r.type ? `（${r.type}）` : ''}`);
+  const warn = responseWarning(r.status, r.type, target.format);
+  if (warn) {
+    lines.push(`  ${warn}`);
+    return { code: 2, lines };
+  }
+  return { code: 0, lines };
+}
+
+async function doPreflight(args) {
+  // 预检自己出的意外一律按“没法判断”处理（退出码 2）：未捕获的异常会让进程以 1 退出，
+  // 看上去和“预检未通过”一模一样
+  try {
+    const arg = String(args[0] || '').trim();
+    // 第二个参数可选：地址本身看不出格式时（既不含 anthropic 也不是以 /v1 结尾），指定按哪种格式探测
+    const forced = String(args[1] || '').trim().toLowerCase();
+    if (!arg || arg.startsWith('-') || (args[1] && forced !== 'anthropic' && forced !== 'openai')) {
+      console.error('用法: hr-multi.mjs preflight <供应商id|上游地址> [anthropic|openai]');
+      return 2;
+    }
+    return await runPreflight(arg, forced);
+  } catch (e) {
+    console.error(`预检自己出错了，没法判断这个上游：${errText(e)}`);
+    return 2;
+  }
+}
+
+// 登记文件存在但用不了有三种情况：读不出来（没有读权限这类）、不是合法的 JSON、内容不是对象。
+// 这三种情况下面的查供应商都等于没查登记，“找不到供应商”和“登记里没有它”的说法就不对了，
+// 找不到供应商时要把是哪一种说出来
+function registryProblem() {
+  if (!existsSync(CONFIG)) return '';
+  let raw;
+  try { raw = readFileSync(CONFIG, 'utf8'); } catch (e) {
+    return `${CONFIG} 读不出来（${e.code === 'EACCES' ? '没有读权限' : errText(e)}），登记里的供应商这次没查到`;
+  }
+  let data;
+  try { data = JSON.parse(raw); } catch { return `${CONFIG} 不是合法的 JSON，登记里的供应商这次没查到`; }
+  if (data && typeof data === 'object' && !Array.isArray(data)) return '';
+  return `${CONFIG} 的内容${data === null ? '是 null' : '是数组'}，不是一个对象，登记里的供应商这次没查到`;
+}
+
+async function runPreflight(arg, forced) {
+  const raw = readConfig();
+  // 内容不是对象（null、数组这类）时按空登记查，具体是哪种情况由 registryProblem 说出来
+  const cfg = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  // 登记文件存在但读不出来时，下面查供应商等于没查登记；这件事要在每个分支里都说出来
+  const registryNote = registryProblem();
+  const isUrl = /^https?:\/\//i.test(arg);
+  // 直接传地址时名字留空：输出里地址只打印一次，而且要经过 safeUrl 去掉账号密码
+  const found = isUrl
+    ? { name: '', upstream: arg, format: forced || formatGuess(arg, ''), proxy: '' }
+    : upstreamOfProvider(arg, cfg);
+  if (found && found.broken) {
+    console.error(found.broken);
+    return 2;
+  }
+  if (!found || found.missing) {
+    const notes = [registryNote, found && found.note].filter(Boolean);
+    // 没带协议头的地址会被当成供应商 id 来找：提醒怎么写才对
+    const looksLikeHost = !isUrl && /^[a-z0-9.-]+\.[a-z]{2,}([/:?]|$)/i.test(arg);
+    console.error(`找不到供应商 ${arg}：既不在 ${CONFIG} 的 providers 登记里，也不在 ZCode 供应商配置里${notes.length ? `（${notes.join('；')}）` : ''}${looksLikeHost ? '。如果这是上游地址，前面要带 http:// 或 https://' : ''}`);
+    return 2;
+  }
+  let target;
+  try { target = probeTarget(found.upstream, found.format); } catch {
+    // 开头不是 http:// 或 https:// 的地址，实例同样发不出请求，这里也解析不出目标
+    const hint = /^https?:\/\//i.test(found.upstream) ? '' : '：开头不是 http:// 或 https://';
+    console.error(`上游地址 ${safeUrl(found.upstream)} 不是合法的 URL${hint}`);
+    return 1;
+  }
+  // 路由器自己监听在 127.0.0.1:<router.port>：拿它做预检只会测到路由器
+  const routerPort = Number((cfg.router && cfg.router.port) || 8787);
+  if (/^(127\.0\.0\.1|localhost|::1)$/i.test(target.url.hostname) && (Number(target.url.port) || 80) === routerPort) {
+    let why;
+    if (isUrl) {
+      why = '';
+    } else if (registryNote) {
+      // 登记文件用不了时不能叫人去核对登记里的 upstream：真实上游只可能在登记里，先把它修好
+      why = `：${registryNote}；ZCode 里 ${arg} 的地址是路由器，真实上游在登记里，先核对登记文件`;
+    } else {
+      why = `：核对 ${CONFIG} 里 ${arg} 的 upstream`;
+    }
+    console.error(`上游地址 ${safeUrl(found.upstream)} 是本地路由器自己，不是供应商的真实上游${why}`);
+    return 2;
+  }
+  const fmt = FORMAT_LABEL[target.format] || '格式未定';
+  // 供应商是从 ZCode 配置里查到的、登记文件却读不出来：照常预检，同时把这件事说出来
+  if (!isUrl && registryNote) console.error(registryNote);
+  console.log(`预检 ${found.name ? `${found.name}：` : ''}${safeUrl(found.upstream)}（${fmt}）`);
+  const { code, lines, verdict, retry } = await preflightCheck(target, { proxy: egressProxy(found.proxy, target.url) });
+  for (const line of lines) console.log(line);
+  let summary = '预检通过';
+  if (code === 1) summary = `预检未通过：${verdict || '域名不存在'}。先和用户核对上游地址${retry ? '，确认没写错就过一会儿重新预检' : ''}，通过之前不要写入任何配置`;
+  else if (code === 2) summary = '预检有警告：把上面的输出告诉用户，确认后再继续';
+  console.log(summary);
+  return code;
+}
+
 // —— 路由器进程 ——
 const HOP_HEADERS = new Set(['connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'host']);
 
@@ -647,13 +1051,14 @@ function serve() {
 }
 
 // —— 入口：handle 供 ensure-proxy.mjs 直接 import（返回 'legacy' 或退出码）；CLI 同语义 ——
-export async function handle(action) {
+export async function handle(action, args = process.argv.slice(3)) {
   if (action === '--serve') { serve(); return null; } // 常驻，不返回
   if (action === 'ensure' || action === 'start') return await doEnsure();
   if (action === 'stop') return await doStop();
   if (action === 'restart') { await doStop(); return await doEnsure(); }
   if (action === 'status') return await doStatus();
-  console.error('用法: hr-multi.mjs [ensure|start|stop|restart|status|--serve]');
+  if (action === 'preflight') return await doPreflight(args);
+  console.error('用法: hr-multi.mjs [ensure|start|stop|restart|status|preflight <供应商id|上游地址> [anthropic|openai]|--serve]');
   return 2;
 }
 

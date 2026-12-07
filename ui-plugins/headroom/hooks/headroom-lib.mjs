@@ -234,6 +234,10 @@ export async function proxyStart(port, backend) {
   if (backend !== 'auto') env.HEADROOM_KOMPRESS_BACKEND = backend;
   env.ANTHROPIC_TARGET_API_URL = process.env.HEADROOM_UPSTREAM_ANTHROPIC || 'https://open.bigmodel.cn/api/anthropic';
   env.OPENAI_TARGET_API_URL = process.env.HEADROOM_UPSTREAM_OPENAI || 'https://open.bigmodel.cn/api/paas/v4';
+  // 模型缓存失效时实例会现场下载：默认走 hf-mirror 镜像并禁 xet（国内直连 HF
+  // 时好时坏；xet 后端实测会内存崩溃中断下载）。已显式设置的环境变量不覆盖
+  if (!env.HF_ENDPOINT) env.HF_ENDPOINT = 'https://hf-mirror.com';
+  if (env.HF_HUB_DISABLE_XET === undefined) env.HF_HUB_DISABLE_XET = '1';
   let child;
   try {
     const logFd = openSync(proxyLog(), 'a');
