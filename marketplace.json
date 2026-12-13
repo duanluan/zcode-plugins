@@ -45,6 +45,19 @@
       ]
     },
     {
+      "name": "subagent",
+      "source": "./subagent",
+      "version": "1.0.0",
+      "description": "Sub Agent：会话里给子智能体指定用哪家的哪个模型——支持供应商名称、供应商顺序、模糊/精确匹配、思考等级（模型不支持时自动适配）、要不要注入 AGENTS.md，一条命令启动子智能体。命令：/subagent（解析并启动）、/subagent-setup（装后必做：默认顺序、匹配、思考等级、提示词、匹配到多个时怎么办、要不要注入 AGENTS.md、提前生成子智能体定义）、/subagent-list（列出当前能用的供应商、模型和思考等级）、/subagent-cleanup（列出并删除已无法使用的子智能体定义）、/subagent-help（用法说明）。",
+      "category": "developer-tools",
+      "tags": [
+        "subagent",
+        "model",
+        "provider",
+        "thinking"
+      ]
+    },
+    {
       "name": "web-search",
       "source": "./web-search",
       "version": "1.0.0",

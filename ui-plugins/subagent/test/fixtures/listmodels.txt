@@ -1,0 +1,19 @@
+<models count="17">
+account:bigmodel-start-plan/GLM-5.4 — Start Plan; levels: low,high,max (default max)
+95e62afc-bd79-40ce-b772-7fbf7df9c04f/glm-5.4 — BigModelMax2; levels: low,high,max (default max)
+95e62afc-bd79-40ce-b772-7fbf7df9c04f/glm-5.3 — BigModelMax2; levels: low,high,max (default max)
+95e62afc-bd79-40ce-b772-7fbf7df9c04f/glm-5.3-flash — BigModelMax2; levels: low,high,max (default max)
+new-provider-5/deepseek-ai/DeepSeek-V4.1-Flash-ultra — LithosAI; levels: disabled,low,high,max (default max)
+new-provider-5/deepseek-ai/DeepSeek-V4.1-Flash-fast — LithosAI; levels: disabled,low,high,max (default max)
+new-provider-5/deepseek-ai/DeepSeek-V4.1-Flash — LithosAI; levels: disabled,low,high,max (default max)
+xiaomi-mimo/mimo-v2.6-pro — XiaomiMiMo; levels: disabled,enabled (default enabled)
+xiaomi-mimo/mimo-v2.6-pro-ultraspeed — XiaomiMiMo; levels: disabled,enabled (default enabled) [current]
+xiaomi-mimo/mimo-v2.6-flash — XiaomiMiMo; levels: disabled,enabled (default enabled)
+xiaomi-mimo/mimo-v2.5-asr — XiaomiMiMo; levels: disabled,enabled (default enabled)
+xiaomi-mimo/mimo-v2.5-tts-voiceclone — XiaomiMiMo; levels: disabled,enabled (default enabled)
+xiaomi-mimo/mimo-v2.5-tts-voicedesign — XiaomiMiMo; levels: disabled,enabled (default enabled)
+new-provider-4/deepseek-v4.1-flash-1017 — OpenKodo; levels: disabled,low,high,max (default max)
+new-provider/deepseek-v4.1-flash — OpenCode1; levels: disabled,low,high,max (default max)
+new-provider/glm-5.3 — OpenCode1; levels: low,high,max (default max)
+new-provider/claude-haiku-5-5 — OpenCode1; levels: disabled,enabled (default enabled)
+</models>

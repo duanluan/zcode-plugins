@@ -1,0 +1,10 @@
+{
+  "name": "subagent",
+  "version": "1.0.0",
+  "description": "Sub Agent：会话里给子智能体指定用哪家的哪个模型——支持供应商名称、供应商顺序、模糊/精确匹配、思考等级（模型不支持时自动适配），一条命令启动子智能体。装后先跑 /subagent-setup 定默认值，日常用 /subagent。",
+  "author": {
+    "name": "duanluan"
+  },
+  "commands": "./commands",
+  "skills": "./skills"
+}

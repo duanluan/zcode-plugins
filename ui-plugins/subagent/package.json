@@ -1,0 +1,6 @@
+{
+  "name": "@duanluan/plugin-subagent",
+  "version": "1.0.0",
+  "private": true,
+  "description": "子智能体模型路由：按供应商顺序与匹配规则解析模型，思考等级自动适配，按需生成子智能体定义并启动。"
+}
