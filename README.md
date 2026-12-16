@@ -1,11 +1,12 @@
 # zcode-plugins
 
-ZCode 插件市场，市场名 `duanluan-zcode-plugins`。围绕 token 效率与代码质量：ZCode Vision 让纯文本模型也能读懂图片，Headroom 在请求层压缩对话历史，rtk 在源头压缩命令输出，OpenCodeReview 提供 Git 变更的行级代码评审，Web Search 补上第三方模型供应商缺失的网页搜索能力。
+ZCode 插件市场，市场名 `duanluan-zcode-plugins`。围绕模型接入、token 效率与代码质量：Antigravity 让 ZCode 通过 Google 账号接入 Google Antigravity（Cloud Code Assist）的 Gemini 4 等模型，ZCode Vision 让纯文本模型也能读懂图片，Headroom 在请求层压缩对话历史，rtk 在源头压缩命令输出，OpenCodeReview 提供 Git 变更的行级代码评审，Web Search 补上第三方模型供应商缺失的网页搜索能力。
 
 ## ✨ 插件一览
 
 | 插件 | 版本 | 作用 | 命令（**加粗 = 装后必做**） |
 |---|---|---|---|
+| [Antigravity](plugins/antigravity/README.md) | 1.0.0 | 接入 Google Antigravity（Cloud Code Assist）：OAuth 登录 Google 账号，本机网关以 google-generative-ai 协议接入 Gemini 4（默认 carbon/neon/hydrogen/argon）等模型，可配置访问 Google 的代理 | **/agy-setup**、/agy-login、/agy-status、/agy-sync、/agy-models、/agy-proxy、/agy-help、/agy |
 | [ZCode Vision](plugins/zcode-vision/README.md) | 1.7.13 | 纯文本模型也能读图（默认跟随会话供应商与其当前模型；识别结果默认纯文本展示，可开启卡片） | **/vision-setup**、/vision-proxy、/vision-chain、/vision |
 | [Headroom](plugins/headroom/README.md) | 1.3.6 | 请求层压缩，省对话 token；任意供应商可接入（/hr-join），CPU/省电自动切换压缩设备 | **/hr-setup**、/hr-join、/hr-status、/hr-proxy、/hr |
 | [rtk](plugins/rtk/README.md) | 1.4.4 | 命令输出源头压缩 60-90%，压缩记录面板可查被省略的输出 | **/rtk-setup**、/rtk-status、/rtk |
@@ -18,7 +19,7 @@ ZCode 插件市场，市场名 `duanluan-zcode-plugins`。围绕 token 效率与
 - **侧栏面板**：headroom 的“压缩记录”、rtk 的“输出记录”，装好后常驻会话侧栏。
 - **内嵌卡片**：zcode-vision 的识图卡片（调 `vision_ask` 时出现）、OpenCodeReview 的评审面板（调 `ocr_render_review` 时出现），不调用就不出现。
 
-Web Search 和 Sub Agent 没有界面，只用命令与配置文件。所有命令的菜单简介里都带用法示例；大部分参数原样传给底层命令行工具。
+Antigravity、Web Search 和 Sub Agent 没有界面，只用命令与配置文件。所有命令的菜单简介里都带用法示例；大部分参数原样传给底层命令行工具。
 
 ## 🗂️ 仓库结构（对齐上游 zcode-plugins）
 

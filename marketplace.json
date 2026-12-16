@@ -82,6 +82,20 @@
         "hook",
         "glm"
       ]
+    },
+    {
+      "name": "antigravity",
+      "source": "./antigravity",
+      "version": "1.0.0",
+      "description": "接入 Google Antigravity（Cloud Code Assist）：OAuth 登录 Google 账号，本机网关仅监听 127.0.0.1，以 google-generative-ai 协议把 Gemini 4（默认 gemini-4-carbon/neon/hydrogen/argon）等模型接入 ZCode，用 /agy-sync 写入供应商配置并自动备份；访问 Google 的代理用 /agy-proxy 单独设置（off 直连）。命令：/agy-setup（装后必做）、/agy-login、/agy-status、/agy-sync、/agy-models、/agy-proxy、/agy-help、/agy。",
+      "category": "developer-tools",
+      "tags": [
+        "antigravity",
+        "google",
+        "gemini",
+        "provider",
+        "oauth"
+      ]
     }
   ]
 }

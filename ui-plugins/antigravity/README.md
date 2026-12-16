@@ -1,0 +1,175 @@
+# Google Antigravity 供应商（antigravity）
+
+[← 返回插件总览](../../README.md#-插件一览)
+
+**装后必做：`/agy-setup`**——登录 Google 账号、选择当前账号可用的模型、把模型写入 ZCode 供应商配置，并发一条真实小请求验证。
+
+## 这个插件解决什么问题
+
+Google Antigravity（Cloud Code Assist）使用 Google OAuth 授权，请求格式也和 ZCode 直接调用 Gemini 的格式不同。本插件在本机启动一个小网关，把两边接起来：
+
+- ZCode 的模型选择里出现自定义供应商 **Google Antigravity**
+- ZCode 用 `google-generative-ai` 协议访问本机网关（默认地址 `http://127.0.0.1:18080/v1beta`）
+- 本机网关使用 Google 登录凭据访问 Google Cloud Code Assist，整理请求并转换响应
+- 网关只监听 `127.0.0.1`，请求需要插件生成的本机 API Key
+
+插件还负责：
+
+- 用 Google OAuth 登录（本地 loopback 回调，浏览器授权），凭据保存在 `~/.zcode/antigravity-oauth.json`（权限 0600）
+- 默认启用四个 Gemini 4 模型：`gemini-4-carbon`、`gemini-4-neon`、`gemini-4-hydrogen`、`gemini-4-argon`；其他模型可用 `/agy-models` 开启
+- 把启用的模型写入 ZCode 供应商配置；新版写入 `~/.zcode/v2/provider_config.json`，旧版 `~/.zcode/v2/config.json` 存在时同步写入
+- 写入前自动备份，只修改本插件创建的供应商条目；`/agy unsync` 只删除本插件写入的条目
+- 管理访问 Google 使用的 HTTP 代理（`/agy-proxy`）
+
+> 风险提示：插件目前可以正常使用，但它不是 Google 官方支持的接入方式，而是通过本机网关以自己的请求访问 Google Antigravity（Cloud Code Assist）。Google Antigravity 对反向代理、非官方客户端及异常请求特征有检测和限制，使用本插件存在账号被限流、限制功能或封禁的风险。请自行评估并遵守 Google 服务条款；非官方集成与 Google 无关，也未获 Google 认可。
+
+## 快速开始
+
+1. 在 ZCode 插件市场安装并启用 **Antigravity**，打开一个新会话。
+2. 运行 `/agy-setup`。
+3. 向导会先查看当前状态：
+   - 未登录时打开浏览器进行 Google 授权；打不开浏览器时，把命令输出的授权链接复制到浏览器打开。
+   - 已经登录时会询问是否重新登录，可以选择保持当前账号。
+4. 登录完成后，向导会列出当前账号实际可用的模型（包含模型 id、上下文、思考档位和额度），让你选择要启用的模型，然后写入 ZCode 供应商配置并发送一条小请求验证。
+5. 如果 ZCode 的模型列表里没有马上出现 `Google Antigravity`，完全退出并重新打开 ZCode，再在模型选择里选择它下面的模型。
+
+登录或请求遇到网络错误时，先看 `/agy-proxy status`；需要指定代理时运行 `/agy-proxy http://127.0.0.1:7897`（换成实际地址）。
+
+## 命令
+
+| 命令 | 作用 |
+|---|---|
+| **/agy-setup** | 首次向导：查看状态 → 登录（已登录会询问是否重新登录）→ 选择账号可用模型 → 同步供应商配置 → 发真实小请求验证 |
+| /agy-login | 登录 / 重新登录。支持 `--logout` 退出、`--no-browser` 不自动打开浏览器、`--wait <秒>` 设置等待授权时间（默认 90 秒） |
+| /agy-status | 查看登录账号、本地网关、供应商配置、启用模型与账号额度。支持 `--no-quota` 跳过额度查询、`--json` 输出 JSON |
+| /agy-sync | 把当前启用模型写入 ZCode 供应商配置，需要时自动启动本地网关 |
+| /agy-models | 查看或修改启用模型：`list`、`available`、`set <模型id...>`、`enable <id>`、`disable <id>`、`all`、`gemini` |
+| /agy-proxy | 查看或设置访问 Google 的 HTTP 代理：`status`、`<http://代理地址>`、`off`（关闭代理，强制直连） |
+| /agy-help | 查看插件命令与用法说明 |
+| /agy | 通用入口，参数原样传给子命令：`status`、`login`、`logout`、`sync`、`unsync`、`models`、`quota`、`proxy`、`test`、`doctor`、`start`、`stop`、`restart` |
+
+常用例子：
+
+```text
+/agy-models available                 # 当前账号可用、不可用的模型
+/agy-models set gemini-4-hydrogen gemini-3.8-flash
+/agy-sync                             # 改完启用模型后同步到 ZCode
+/agy-proxy off                        # 关闭代理，后续请求直连
+/agy test gemini-4-hydrogen           # 发一条小请求验证
+/agy unsync                           # 从 ZCode 配置中删除本插件供应商
+```
+
+改完启用模型后需要运行 `/agy-sync` 才会写进 ZCode。删除供应商配置请用 `/agy unsync`，没有单独的 `/agy-unsync` 命令。`/agy logout` 只退出账号，不会删除 ZCode 里已经写入的供应商配置。
+
+## 模型
+
+默认启用的四个模型：
+
+| ZCode 模型 id | 显示名 | Antigravity 运行时模型 id | 思考档位 |
+|---|---|---|---|
+| `gemini-4-carbon` | Gemini 4 Carbon | `gemini-4-carbon-high` | low / medium / high |
+| `gemini-4-neon` | Gemini 4 Neon | `gemini-4-neon-xhigh` | low / medium / high / xhigh |
+| `gemini-4-hydrogen` | Gemini 4 Hydrogen | `gemini-4-hydrogen-xhigh` | low / medium / high / xhigh |
+| `gemini-4-argon` | Gemini 4 Argon | `gemini-4-argon-high` | low / medium / high |
+
+上下文按 ZCode 内置 Gemini 4 规则写为 1048576，最大输出 65536，输入支持文本 / 图片 / 音频 / 视频 / PDF。
+
+插件还内置了 Gemini 3.8 / 3.7 / 3.6 / 3.5 Flash、Gemini 3.1 Pro、Gemini 3 Flash、Claude Opus / Sonnet 4.6、Claude Opus / Sonnet 5.5、GPT-OSS 120B 等可选模型，完整列表和每个模型的上下文、思考档位用 `/agy-models list` 查看。登录后网关会读取账号实际可用的模型目录：`/agy-models available` 显示账号可用性；`/agy-sync` 会跳过当前账号不可用的模型。
+
+## 工作原理
+
+```text
+ZCode
+  │  google-generative-ai
+  │  /v1beta/models/{model}:streamGenerateContent
+  ▼
+本机网关 127.0.0.1:18080
+  │  Google OAuth 凭据
+  ▼
+Google Cloud Code Assist
+  /v1internal:streamGenerateContent
+```
+
+网关提供的接口：
+
+| 接口 | 用途 |
+|---|---|
+| `POST /v1beta/models/{model}:streamGenerateContent`、`:generateContent` | ZCode 新版供应商使用的 Gemini 原生协议 |
+| `GET /v1beta/models`、`GET /v1/models` | 返回当前启用的模型列表 |
+| `POST /v1/messages`、`POST /v1/messages/count_tokens` | Anthropic 协议，供旧版 `config.json` 的 legacy 供应商使用 |
+| `GET /health` | 健康检查 |
+| `/admin/*` | 插件命令内部使用：登录状态、模型、额度、退出 |
+
+请求转换在网关里完成：
+
+- 把 Gemini `generateContent` 请求整理成 Antigravity 内部请求体，包括角色归一化、工具名清洗与还原、函数响应分组、思考签名清理、工具 schema 清理
+- 把上游返回的 `{response: ...}` 包装拆开，还原成 ZCode 能识别的 Gemini 响应块，流式响应按 SSE 逐块返回
+- 旧版 legacy 入口把 Anthropic Messages 请求转换成 Antigravity 内部格式，并把响应转换回 Anthropic Messages 格式
+
+### 网关生命周期
+
+- 默认监听 `127.0.0.1:18080`；端口被占用时自动在后续端口中找空闲端口，并更新插件配置与已写入的 ZCode 供应商地址
+- SessionStart 钩子在已经登录且 `autoStart` 没有设为 `false` 时自动确保网关运行；未初始化、未登录或启动失败时不阻塞会话启动
+- 网关是脱离终端运行的本机进程，日志写入 `~/.zcode/antigravity-gateway.log`；日志不记录提示词与模型回复
+- `/agy start`、`/agy stop`、`/agy restart` 可以手动管理网关；`/agy doctor` 检查配置、登录、网关和供应商地址是否一致
+
+### 访问 Google 的代理
+
+网关访问 Google 时按以下顺序决定代理：
+
+1. `~/.zcode/antigravity.json` 里保存的 `proxy`（用 `/agy-proxy <地址>` 设置）
+2. 环境变量 `HTTPS_PROXY` / `https_proxy` / `HTTP_PROXY` / `http_proxy` / `ALL_PROXY` / `all_proxy`
+3. 自动探测本机代理 `127.0.0.1:7897`、`127.0.0.1:7890`、`127.0.0.1:10809`
+4. 以上都没有时直连
+
+- `/agy-proxy status` 查看当前生效代理和已保存配置
+- `/agy-proxy http://127.0.0.1:7897` 保存代理地址并启用代理（可以省略 `http://`），只支持 HTTP / HTTPS 代理，不支持 SOCKS；正在运行的网关会自动重启
+- `/agy-proxy off` 清除已保存的代理并改为直连：同时忽略代理环境变量和本地代理自动探测，重启网关时也会从网关进程环境里移除代理相关环境变量；之后再设置代理地址会重新启用代理
+
+**和 zcode-pro 代理链的关系**：zcode-pro 的代理链（包括链里的 custom 代理节点）不会让本插件的 Google 请求走它。原因是本插件在 ZCode 里的供应商上游地址是本机网关 `127.0.0.1:<端口>`，代理链的 custom 节点只作用于 zcode-pro 转发器连接供应商上游的那一段，而且回环地址默认跳过代理；真正发往 Google 的请求由本机网关进程自己发出，使用的是上面的代理配置。另外，zcode-pro 代理链目前只列出支持 Anthropic / OpenAI 协议的供应商，Google Antigravity（`google-generative-ai`）不在它的可选列表里。要让 Google 访问经过代理，请直接使用 `/agy-proxy <代理地址>`；需要直连时用 `/agy-proxy off`。
+
+## 文件与数据
+
+| 路径 | 说明 |
+|---|---|
+| `~/.zcode/antigravity.json` | 插件配置：端口、本机网关 API Key、供应商 id / 名称、启用模型、`autoStart`、`proxy`、`proxyMode` |
+| `~/.zcode/antigravity-oauth.json` | Google OAuth 凭据（refresh / access token、账号邮箱、项目 id），权限 0600 |
+| `~/.zcode/antigravity-gateway.json` | 网关运行状态（pid、端口、启动时间） |
+| `~/.zcode/antigravity-cache.json` | 账号模型目录缓存 |
+| `~/.zcode/antigravity-gateway.log` | 网关日志 |
+| `~/.zcode/antigravity-backups/` | 写入 ZCode 配置前的自动备份，保留最近 20 份 |
+| `~/.zcode/v2/provider_config.json` | 新版 ZCode 的供应商配置，写入 `api.type = google-generative-ai` 的 Google Antigravity 条目与模型规则 |
+| `~/.zcode/v2/config.json` | 旧版配置；文件存在时同步写入 legacy 供应商条目（Anthropic 格式） |
+
+Windows 下 `~` 对应 `%USERPROFILE%`。
+
+## 平台与运行环境
+
+- ZCode 桌面版，Windows / macOS / Linux 均可使用；插件本身不需要额外安装命令行工具
+- 命令入口通过 Node.js 执行，请确保系统 `PATH` 中有 `node`；会话启动钩子会依次寻找 `PATH` 中的 Node.js、常见安装位置和 ZCode 自带运行时，找不到时不阻塞会话
+- 登录需要浏览器完成 Google 授权；浏览器无法自动打开时复制命令打印的授权链接手动打开
+- 使用插件时的数据文件都保存在 `~/.zcode` 下
+
+## 安全说明
+
+- 网关和 OAuth 回调只监听 `127.0.0.1`
+- 网关请求需要本机随机生成的 API Key（写入 ZCode 供应商配置），插件支持从 `x-goog-api-key`、`x-api-key`、`Authorization: Bearer` 或查询参数 `key` 校验
+- 不保存提示词或模型回复，日志只记录启动与错误
+- 写入 ZCode 配置前自动备份；遇到同名但不是本插件创建的供应商会拒绝覆盖并报错
+- 退出登录用 `/agy logout`；从 ZCode 删除供应商配置用 `/agy unsync`（不会删除登录凭据，除非另外执行 logout）
+- 本插件通过本机网关访问 Antigravity 接口，源码中按官方 CLI 的请求头与压缩行为做了接近处理，但仍属于非官方接入；Antigravity 的防反向代理检测可能导致账号限流、功能限制或封禁，相关风险由使用者承担
+- 默认使用开源项目 dsh-antigravity（MIT）公开的 OAuth 桌面客户端参数，可用环境变量 `ANTIGRAVITY_OAUTH_CLIENT_ID` / `ANTIGRAVITY_OAUTH_CLIENT_SECRET` 覆盖
+
+## 排错
+
+- 模型列表里没有 `Google Antigravity`：运行 `/agy-sync` 后完全退出并重新打开 ZCode
+- 登录或请求报 `fetch failed`、连接超时：先运行 `/agy-proxy status` 看当前代理；需要指定代理时运行 `/agy-proxy http://127.0.0.1:7897`（换成实际 HTTP 代理地址），关闭代理直连用 `/agy-proxy off`
+- 请求报 401 / 403 / 429：先用 `/agy-login` 重新登录；额度与模型资格以当前 Google 账号为准，`/agy-status` 可以查看额度和可用模型
+- ZCode 供应商配置未写入或地址与网关端口不一致：运行 `/agy-sync` 更新
+- 网关卡在旧端口或异常：`/agy restart` 重启；日志在 `~/.zcode/antigravity-gateway.log`
+- 同步时报同名供应商不是本插件创建：按提示里的供应商 id 检查 ZCode 配置，不要手动覆盖；确认后再重新同步
+- 无法判断问题：运行 `/agy doctor`；需要把状态发给别人协助排查时用 `/agy status --json`，输出包含插件配置（其中有本机网关 API Key），分享前先删除敏感字段
+
+## 参考与许可
+
+协议与模型映射参考了 [Hhz0823/ZCode-Antigravity](https://github.com/Hhz0823/ZCode-Antigravity)（含其固定版本 CLIProxyAPI 的转换逻辑）与 [LiZhenNet/dsh-antigravity](https://github.com/LiZhenNet/dsh-antigravity)（MIT）。

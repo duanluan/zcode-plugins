@@ -1,0 +1,9 @@
+{
+  "name": "antigravity",
+  "version": "1.0.0",
+  "description": "接入 Google Antigravity（Cloud Code Assist）：OAuth 登录 Google 账号，本机网关仅监听 127.0.0.1，以 google-generative-ai 协议把 Gemini 4（默认 carbon/neon/hydrogen/argon）等模型接入 ZCode。安装后运行 /agy-setup 登录并写入供应商配置；/agy-proxy 设置访问 Google 的代理（off 直连）。",
+  "author": {
+    "name": "duanluan"
+  },
+  "commands": "./commands"
+}
