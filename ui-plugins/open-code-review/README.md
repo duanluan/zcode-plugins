@@ -2,6 +2,8 @@
 
 [← 返回插件总览](../../README.md#-插件一览)
 
+> **环境要求**：需要 Node.js、npm（`/ocr-setup` 用 `npm i -g` 安装 ocr 命令）和 python3（`/ocr-setup` 写入配置文件用）。
+
 **装后必做：`/ocr-setup`**——安装 ocr 命令（npm 全局包，缺 bin 链接时自动修复），并把二进制路径记录到 `~/.zcode/open-code-review.json`。委托模式由 ZCode 自身模型完成评审，**不需要为 ocr 配置任何 LLM**，装完即可用 `/ocr-delegate-review`。
 
 ### 🌟 委托模式（推荐）`/ocr-delegate-review`
@@ -12,7 +14,7 @@ ocr 用确定性工程解决“评审哪些文件、按什么规则”两个问�
 /ocr-delegate-review                          # 工作区改动（暂存+未暂存+未跟踪）
 /ocr-delegate-review --from main --to feat-x  # 分支范围（merge-base 模式）
 /ocr-delegate-review --commit abc123          # 单个提交
-/ocr-delegate-review -b “这次改的是登录限流”    # 带业务背景
+/ocr-delegate-review -b "这次改的是登录限流"    # 带业务背景
 ```
 
 流程：`ocr delegate preview`（选文件）→ `ocr delegate rule`（出规则）→ ZCode 逐文件取 diff 评审 → 高/中问题展示并自动修复（低置信度静默丢弃）→ 跑测试验证。命令内置“第 0 步：确定评审目标”——当前目录不是 git 仓库时，会结合会话上下文推断目标项目，不明确时先行确认，不擅自切换评审目标。

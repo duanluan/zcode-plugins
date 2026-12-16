@@ -1,5 +1,7 @@
 # Sub Agent
 
+[← 返回插件总览](../../README.md#-插件一览)
+
 会话里指定子智能体用什么模型——供应商名称、供应商顺序、模糊/精确匹配、思考等级——一条命令启动子智能体。思考等级在模型不支持时自动适配。
 
 ## 背景
@@ -68,4 +70,4 @@ ZCode 的子智能体用哪个模型，只能写在它的定义文件（`~/.zcod
 - 调用一律经插件自带的启动器：`lib/runtime.cmd`（Linux、macOS、Git Bash，用 `sh` 调）或 `lib/runtime-win.cmd`（Windows 的 cmd），先找 node，找不到就用 ZCode 自带的运行时。
 - 测试：`node test/resolve.test.mjs`（思考等级适配的用例对照 zcode-pro）。
 - 构建安装（仓库根）：`pnpm build && scripts/install-plugin-local.sh subagent`，然后开新会话验证。
-- 设计决策见 `docs/adr/0011-on-demand-subagent-definitions.md`（为什么按需生成、第一次为什么要多一条消息），术语见 `CONTEXT.md`。
+- 设计决策见 [ADR-0011](../../docs/adr/0011-on-demand-subagent-definitions.md)（为什么按需生成、第一次为什么要多一条消息），术语见 [CONTEXT.md](../../CONTEXT.md)。
