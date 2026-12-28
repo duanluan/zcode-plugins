@@ -1,6 +1,6 @@
 # zcode-plugins
 
-ZCode 插件市场，市场名 `duanluan-zcode-plugins`。围绕模型接入、token 效率与代码质量：ZCode Vision 让纯文本模型也能读懂图片，Headroom 在请求层压缩对话历史，rtk 在源头压缩命令输出，OpenCodeReview 提供 Git 变更的行级代码评审，Web Search 补上第三方模型供应商缺失的网页搜索能力，Sub Agent 让子智能体用指定的供应商、模型和思考等级，Antigravity 让 ZCode 通过 Google 账号接入 Google Antigravity（Cloud Code Assist）的 Gemini 4 等模型。
+ZCode 插件市场，市场名 `duanluan-zcode-plugins`。围绕模型接入、token 效率与代码质量：ZCode Vision 让纯文本模型也能读懂图片，Headroom 在请求层压缩对话历史，rtk 在源头压缩命令输出，OpenCodeReview 提供 Git 变更的行级代码评审，Web Search 补上第三方模型供应商缺失的网页搜索能力，Sub Agent 让子智能体用指定的供应商、模型和思考等级，Antigravity 让 ZCode 通过 Google 账号接入 Google Antigravity（Cloud Code Assist）的 Gemini 4 等模型，Remote Connections 保存 SSH 登录信息、让会话里的 AI 直接在已保存的机器上执行命令（密码加密存本机、不进对话）。
 
 ## ✨ 插件一览
 
@@ -13,6 +13,7 @@ ZCode 插件市场，市场名 `duanluan-zcode-plugins`。围绕模型接入、t
 | [Web Search](plugins/web-search/README.md) | 1.0.0 | 多引擎网页搜索与整页抓取，补上不支持原生搜索的供应商（43 个引擎，19 个免 key） | **/web-search-setup**、/web-search-config、/web-search-test、/web-search-doctor、/web-search |
 | [Sub Agent](plugins/subagent/README.md) | 1.0.0 | 给子智能体指定用哪家的哪个模型和哪一档思考等级（供应商顺序、模糊/精确匹配，思考等级模型不支持时自动适配），启动子智能体 | **/subagent-setup**、/subagent、/subagent-list、/subagent-cleanup、/subagent-help |
 | [Antigravity](plugins/antigravity/README.md) | 1.1.0 | 接入 Google Antigravity（Cloud Code Assist）：多账号隔离档案、混合目录（含 Gemini Helium / Gemini 4 / Claude 5.5 与上游动态发现）、分层冷却熔断与本机 google-generative-ai 网关 | **/agy-setup**、/agy-login、/agy-account、/agy-status、/agy-sync、/agy-models、/agy-proxy、/agy-help、/agy |
+| [Remote Connections](plugins/remote-connections/README.md) | 1.0.0 | 保存 SSH 登录信息（加密存本机），会话里的 AI 用 remote_exec 在已保存的机器上执行命令，密码不进对话；执行确认跟会话权限走 | **/remote** |
 
 点击插件名进入该插件的完整文档。
 
@@ -22,6 +23,7 @@ ZCode 插件市场，市场名 `duanluan-zcode-plugins`。围绕模型接入、t
 | rtk | 侧栏面板 | “输出记录”：最近被压缩的命令输出，点开看被省略的完整内容 | 装好后常驻会话侧栏 |
 | ZCode Vision | 内嵌卡片 | 识图卡片：被识别的图片与问答，可在图上框选区域追问 | 调 `vision_ask` 时出现（默认关闭，纯插件安装时按纯文本展示） |
 | OpenCodeReview | 内嵌卡片 | 评审面板：按严重级分组，勾选已处理，把未处理项交回对话 | 调 `ocr_render_review` 时出现 |
+| Remote Connections | 内嵌卡片 | 远程连接管理：连接列表、录密码、测试连接、开关功能 | 调 `/remote` 时出现 |
 
 交互页面需 ZCode ≥ 3.15.1 桌面端，旧版客户端自动退回纯文本。多数命令的菜单简介里带用法示例；大部分参数原样传给底层命令行工具。
 

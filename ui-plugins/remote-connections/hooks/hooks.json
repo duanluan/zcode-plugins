@@ -1,0 +1,41 @@
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "remote_exec$",
+        "hooks": [
+          {
+            "type": "process",
+            "command": "/bin/sh",
+            "args": ["${ZCODE_PLUGIN_ROOT}/hooks/runtime.cmd", "${ZCODE_PLUGIN_ROOT}/hooks/confirm-hook.mjs"],
+            "timeoutMs": 5000
+          },
+          {
+            "type": "process",
+            "command": "cmd.exe",
+            "args": ["/c", "${ZCODE_PLUGIN_ROOT}\\hooks\\runtime-win.cmd", "${ZCODE_PLUGIN_ROOT}\\hooks\\confirm-hook.mjs"],
+            "timeoutMs": 5000
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "process",
+            "command": "/bin/sh",
+            "args": ["${ZCODE_PLUGIN_ROOT}/hooks/runtime.cmd", "${ZCODE_PLUGIN_ROOT}/hooks/inject-hook.mjs"],
+            "timeoutMs": 5000
+          },
+          {
+            "type": "process",
+            "command": "cmd.exe",
+            "args": ["/c", "${ZCODE_PLUGIN_ROOT}\\hooks\\runtime-win.cmd", "${ZCODE_PLUGIN_ROOT}\\hooks\\inject-hook.mjs"],
+            "timeoutMs": 5000
+          }
+        ]
+      }
+    ]
+  }
+}

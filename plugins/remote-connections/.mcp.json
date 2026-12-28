@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "remote": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "${ZCODE_PLUGIN_ROOT}/mcp/server.mjs"
+      ],
+      "timeoutMs": 660000
+    }
+  }
+}

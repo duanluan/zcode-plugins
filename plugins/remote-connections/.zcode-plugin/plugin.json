@@ -1,0 +1,10 @@
+{
+  "name": "remote-connections",
+  "version": "1.0.0",
+  "description": "远程连接管理：保存 SSH 登录信息（别名、地址、端口、用户、密码/私钥），会话里的 AI 用 remote_exec 工具在已保存的机器上执行命令，密码由本机程序交给 ssh、不进对话。执行确认跟会话权限走（完全访问不确认，自主模式只确认有风险的命令；条目可开“严格执行前确认”）。清单随会话注入（pro 在场时让位给 pro 的提示词注入）。存储：~/.zcode/remote-connections.json（AES-256-GCM 加密，密钥 remote-connections.key）。命令 /remote。",
+  "author": {
+    "name": "duanluan"
+  },
+  "commands": "./commands",
+  "skills": "./skills"
+}
