@@ -1,9 +1,10 @@
-// 本地 Anthropic 兼容网关（默认 127.0.0.1:18080）：给 ZCode 提供 /v1/messages，
-// 同时暴露仅本机可用的管理接口（OAuth 登录、额度、模型目录）。
+// 本地供应商网关（默认 127.0.0.1:18080）：
+// - 向 ZCode 暴露 google-generative-ai（/v1beta/models/...）与旧版 Anthropic（/v1/messages）接口
+// - 暴露仅本机可用的管理接口（多账号档案、OAuth 登录、混合模型目录、额度、冷却熔断）
+// - 日志带 ISO 时间戳与分类，不记录提示词、回复或密钥
 
 import http from 'node:http';
 import fs from 'node:fs';
-import path from 'node:path';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   OAUTH_CALLBACK_PATH,
@@ -11,8 +12,8 @@ import {
   AUTH_URL as GOOGLE_AUTH_URL,
   AuthError,
   clearAuthCache,
+  clientIdentitySummary,
   credentialSummary,
-  deleteCredentials,
   exchangeAuthorizationCode,
   ensureAccessContext,
   generatePKCE,
@@ -20,8 +21,28 @@ import {
   readCredentials,
 } from './auth.mjs';
 import {
+  getAccount,
+  getActiveAccount,
+  getActiveEnabledModels,
+  listAccounts,
+  readAccountCache,
+  removeAccount,
+  renameAccount,
+  switchActiveAccount,
+  updateAccountEnabledModels,
+  upsertAccountLogin,
+  validateAlias,
+  writeAccountCache,
+} from './accounts.mjs';
+import {
+  clearCooldown,
+  getCooldownSummary,
+  renameCooldownAccount,
+} from './cooldown.mjs';
+import {
   AntigravityHttpError,
   anthropicErrorTypeForStatus,
+  clearClientCaches,
   fetchAccountQuota,
   fetchCatalog,
   streamAntigravityGemini,
@@ -33,7 +54,12 @@ import {
   estimateInputTokens,
   eventsToAnthropicMessage,
 } from './anthropic.mjs';
-import { CLIENT_MODELS, getModel } from './catalog.mjs';
+import {
+  CLIENT_MODELS,
+  buildDiscoveredModel,
+  getModel,
+  normalizeDiscoveredEntry,
+} from './catalog.mjs';
 import {
   mergeGeminiChunks,
   parseAntigravitySseLine,
@@ -42,14 +68,15 @@ import {
 import {
   CALLBACK_SCAN_END,
   DEFAULT_CALLBACK_PORT,
+  DEFAULT_ENABLED_MODELS,
   ensurePluginConfig,
   loadPluginConfig,
-  savePluginConfig,
-  updatePluginConfig,
+  maskProxyUrl,
+  normalizeProxyUrl,
+  sanitizeConfigForDisplay,
 } from './config.mjs';
 import {
-  cachePath,
-  credentialPath,
+  formatLogLine,
   statePath,
   writeJsonAtomic,
   readJsonSafe,
@@ -57,9 +84,26 @@ import {
   safeJsonParse,
 } from './paths.mjs';
 
-const VERSION = '1.0.0';
+export const VERSION = '1.1.0';
 const MAX_BODY_BYTES = 128 * 1024 * 1024;
 const LOGIN_TIMEOUT_MS = 30 * 60 * 1000;
+const CATALOG_CACHE_TTL_MS = 30 * 60 * 1000;
+
+function logInfo(category, message, extraSecrets = []) {
+  console.log(formatLogLine('INFO', category, message, extraSecrets));
+}
+
+function logError(category, message, extraSecrets = []) {
+  console.error(formatLogLine('ERROR', category, message, extraSecrets));
+}
+
+function currentDaemonProxySummary() {
+  for (const key of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
+    const normalized = normalizeProxyUrl(process.env[key]);
+    if (normalized) return { active: true, url: maskProxyUrl(normalized) };
+  }
+  return { active: false, url: '' };
+}
 
 function sendJson(res, status, body, headers = {}) {
   const payload = JSON.stringify(body);
@@ -67,13 +111,14 @@ function sendJson(res, status, body, headers = {}) {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(payload),
     'Cache-Control': 'no-store',
+    ...(status === 413 ? { Connection: 'close' } : {}),
     ...headers,
   });
   res.end(payload);
 }
 
-function sendError(res, status, type, message) {
-  sendJson(res, status, { type: 'error', error: { type, message } });
+function sendError(res, status, type, message, extra = {}) {
+  sendJson(res, status, { type: 'error', error: { type, message, ...extra } });
 }
 
 function googleStatusName(status) {
@@ -191,22 +236,19 @@ function listenOnPort(server, port, host = '127.0.0.1') {
   });
 }
 
-function closeServer(server) {
-  return new Promise((resolve) => {
-    if (!server) return resolve();
-    try { server.close(() => resolve()); } catch { resolve(); }
-    setTimeout(resolve, 500);
-  });
-}
-
-function buildModelList(config, catalogModels) {
+function buildModelList(enabledModels, catalogModels) {
   const catById = new Map((catalogModels || []).map((m) => [m.id, m]));
-  const enabled = new Set(config.enabledModels || []);
-  return CLIENT_MODELS.map((model) => {
+  const enabled = new Set(enabledModels || []);
+  const seen = new Set();
+  const list = [];
+
+  for (const model of CLIENT_MODELS) {
+    seen.add(model.id);
     const found = catById.get(model.id);
-    return {
+    list.push({
       id: model.id,
       name: model.name,
+      source: 'builtin',
       enabled: enabled.has(model.id),
       available: found ? found.available : null,
       runtimeId: found?.runtimeId || undefined,
@@ -215,21 +257,169 @@ function buildModelList(config, catalogModels) {
       inputModalities: model.inputModalities,
       outputModalities: model.outputModalities,
       reasoningEfforts: model.reasoningEfforts,
+      thinkingStyle: model.thinkingStyle,
+      defaultEffort: model.defaultEffort,
+      supportsPdf: Boolean(model.supportsPdf),
+      supportsJsonSchemaOutput: Boolean(model.supportsJsonSchemaOutput),
       ...(found?.remainingFraction !== undefined ? { remainingFraction: found.remainingFraction } : {}),
       ...(found?.resetTime ? { resetTime: found.resetTime } : {}),
-    };
-  });
+      ...(found?.fiveHourRemainingFraction !== undefined ? { fiveHourRemainingFraction: found.fiveHourRemainingFraction } : {}),
+      ...(found?.fiveHourResetTime ? { fiveHourResetTime: found.fiveHourResetTime } : {}),
+      ...(found?.weeklyRemainingFraction !== undefined ? { weeklyRemainingFraction: found.weeklyRemainingFraction } : {}),
+      ...(found?.weeklyResetTime ? { weeklyResetTime: found.weeklyResetTime } : {}),
+    });
+  }
+
+  for (const item of catalogModels || []) {
+    if (!isRecord(item) || !item.id || seen.has(item.id)) continue;
+    seen.add(item.id);
+    const normalized = normalizeDiscoveredEntry(item) || buildDiscoveredModel(item.id, item);
+    list.push({
+      id: normalized.id,
+      name: normalized.name,
+      source: 'discovered',
+      enabled: enabled.has(normalized.id),
+      available: item.available !== undefined ? Boolean(item.available) : true,
+      runtimeId: item.runtimeId || normalized.runtimeId,
+      contextWindow: normalized.contextWindow,
+      maxTokens: normalized.maxTokens,
+      inputModalities: normalized.inputModalities,
+      outputModalities: normalized.outputModalities,
+      reasoningEfforts: normalized.reasoningEfforts,
+      thinkingStyle: normalized.thinkingStyle,
+      defaultEffort: normalized.defaultEffort,
+      supportsPdf: Boolean(normalized.supportsPdf),
+      supportsJsonSchemaOutput: Boolean(normalized.supportsJsonSchemaOutput),
+      ...(item.remainingFraction !== undefined ? { remainingFraction: item.remainingFraction } : {}),
+      ...(item.resetTime ? { resetTime: item.resetTime } : {}),
+      ...(item.fiveHourRemainingFraction !== undefined ? { fiveHourRemainingFraction: item.fiveHourRemainingFraction } : {}),
+      ...(item.fiveHourResetTime ? { fiveHourResetTime: item.fiveHourResetTime } : {}),
+      ...(item.weeklyRemainingFraction !== undefined ? { weeklyRemainingFraction: item.weeklyRemainingFraction } : {}),
+      ...(item.weeklyResetTime ? { weeklyResetTime: item.weeklyResetTime } : {}),
+    });
+  }
+
+  // 用户手动启用过但当前缓存里暂未拉到的动态模型也保留展示，避免悄悄消失
+  for (const id of enabled) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const fallback = buildDiscoveredModel(id, {});
+    list.push({
+      id: fallback.id,
+      name: fallback.name,
+      source: 'discovered',
+      enabled: true,
+      available: null,
+      runtimeId: fallback.runtimeId,
+      contextWindow: fallback.contextWindow,
+      maxTokens: fallback.maxTokens,
+      inputModalities: fallback.inputModalities,
+      outputModalities: fallback.outputModalities,
+      reasoningEfforts: fallback.reasoningEfforts,
+      thinkingStyle: fallback.thinkingStyle,
+      defaultEffort: fallback.defaultEffort,
+      supportsPdf: Boolean(fallback.supportsPdf),
+      supportsJsonSchemaOutput: Boolean(fallback.supportsJsonSchemaOutput),
+    });
+  }
+  return list;
 }
 
 export function healthProof(apiKey, challenge) {
   return createHmac('sha256', String(apiKey || '')).update(String(challenge || '')).digest('hex');
 }
 
-export function createGateway({ config: initialConfig }) {
+export function createGateway({ config: initialConfig, reloadFromDisk = false }) {
   let config = initialConfig;
   let loginFlow = null;
   let loginStartPromise = null;
-  let cachedCatalog = null;
+  let loginStartAlias = null;
+  const cachedCatalogByAlias = new Map();
+
+  function currentSecrets() {
+    return [config?.apiKey, config?.oauthClient?.clientSecret].filter((v) => typeof v === 'string' && v.length >= 6);
+  }
+
+  function gwLogInfo(category, message) {
+    logInfo(category, message, currentSecrets());
+  }
+
+  function gwLogError(category, message) {
+    logError(category, message, currentSecrets());
+  }
+
+  function refreshConfigFromDisk() {
+    if (!reloadFromDisk) return config;
+    try {
+      const disk = loadPluginConfig();
+      if (disk) {
+        config = {
+          ...disk,
+          port: initialConfig.port || disk.port,
+          apiKey: disk.apiKey || initialConfig.apiKey,
+        };
+      }
+    } catch { /* 磁盘配置异常时保留当前内存配置 */ }
+    return config;
+  }
+
+  function syncMemoryConfigAfterAccountChange() {
+    if (reloadFromDisk) return refreshConfigFromDisk();
+    config = {
+      ...config,
+      activeAccount: activeAlias(),
+      enabledModels: getActiveEnabledModels(config),
+    };
+    return config;
+  }
+
+  function currentEnabledModels() {
+    const cfg = refreshConfigFromDisk();
+    return getActiveEnabledModels(cfg);
+  }
+
+  function activeAlias() {
+    return getActiveAccount()?.alias || '';
+  }
+
+  function isCatalogFresh(entry) {
+    return Boolean(entry && Number.isFinite(entry.fetchedAt) && entry.fetchedAt > 0 && (Date.now() - entry.fetchedAt < CATALOG_CACHE_TTL_MS));
+  }
+
+  function getCachedCatalogForAlias(alias) {
+    if (!alias) return null;
+    const mem = cachedCatalogByAlias.get(alias);
+    if (mem && isCatalogFresh(mem)) return mem;
+    const disk = readAccountCache(alias);
+    if (Array.isArray(disk?.catalogModels)) {
+      const entry = {
+        catalogModels: disk.catalogModels,
+        discoveredModels: Array.isArray(disk.discoveredModels)
+          ? disk.discoveredModels
+          : disk.catalogModels.filter((m) => m?.source === 'discovered'),
+        fetchedAt: Number(disk.fetchedAt) || 0,
+      };
+      cachedCatalogByAlias.set(alias, entry);
+      return entry;
+    }
+    return mem || null;
+  }
+
+  function getActiveDiscoveredModels() {
+    const alias = activeAlias();
+    const cached = getCachedCatalogForAlias(alias);
+    return Array.isArray(cached?.discoveredModels) ? cached.discoveredModels : [];
+  }
+
+  function resolveKnownModel(modelId) {
+    const discovered = getActiveDiscoveredModels();
+    const direct = getModel(modelId, discovered);
+    if (direct) return direct;
+    // 已被明确启用在账号 enabledModels 里的动态模型，即使缓存尚未热身也放行
+    const enabled = new Set(currentEnabledModels());
+    if (enabled.has(modelId)) return buildDiscoveredModel(modelId, {});
+    return undefined;
+  }
 
   function loginStatusPublic() {
     if (!loginFlow) return { status: 'idle' };
@@ -237,48 +427,87 @@ export function createGateway({ config: initialConfig }) {
       status: loginFlow.status,
       authUrl: loginFlow.status === 'pending' ? loginFlow.authUrl : undefined,
       redirectUri: loginFlow.status === 'pending' ? loginFlow.redirectUri : undefined,
+      alias: loginFlow.alias,
+      action: loginFlow.action,
       email: loginFlow.email,
       projectId: loginFlow.projectId,
       error: loginFlow.error,
     };
   }
 
-  function closeCurrentLogin({ reset = true } = {}) {
-    const flow = loginFlow;
+  function closeFlow(flow, { resetGlobal = false, force = true } = {}) {
     if (!flow) return;
-    if (flow.timer) clearTimeout(flow.timer);
-    if (flow.server) {
-      try { flow.server.close(); } catch { /* ignore */ }
+    if (flow.timer) {
+      clearTimeout(flow.timer);
+      flow.timer = null;
     }
-    if (reset) loginFlow = null;
+    if (flow.server) {
+      const srv = flow.server;
+      flow.server = null;
+      try { srv.close(); } catch { /* ignore */ }
+      if (force) {
+        try { srv.closeAllConnections?.(); } catch { /* ignore */ }
+      } else {
+        // 允许当前 OAuth 回调响应（Connection: close）完整刷回浏览器后再回收残留连接
+        try { srv.closeIdleConnections?.(); } catch { /* ignore */ }
+        setTimeout(() => {
+          try { srv.closeAllConnections?.(); } catch { /* ignore */ }
+        }, 1500).unref();
+      }
+    }
+    if (resetGlobal && loginFlow === flow) loginFlow = null;
   }
 
-  async function startLoginFlow() {
-    if (loginFlow?.status === 'pending') {
-      return {
-        status: 'pending',
-        authUrl: loginFlow.authUrl,
-        redirectUri: loginFlow.redirectUri,
-      };
+  function closeCurrentLogin({ reset = true } = {}) {
+    closeFlow(loginFlow, { resetGlobal: reset });
+  }
+
+  async function startLoginFlow({ accountAlias } = {}) {
+    const requestedAlias = typeof accountAlias === 'string' && accountAlias.trim()
+      ? validateAlias(accountAlias)
+      : '';
+    while (true) {
+      if (loginFlow?.status === 'pending' && loginFlow.requestedAlias === requestedAlias) {
+        return {
+          status: 'pending',
+          authUrl: loginFlow.authUrl,
+          redirectUri: loginFlow.redirectUri,
+        };
+      }
+      if (loginStartPromise) {
+        if (loginStartAlias === requestedAlias) return loginStartPromise;
+        await loginStartPromise.catch(() => {});
+        continue;
+      }
+      break;
     }
-    if (loginStartPromise) return loginStartPromise;
+    loginStartAlias = requestedAlias;
     loginStartPromise = (async () => {
       if (loginFlow) closeCurrentLogin({ reset: true });
-      return doStartLoginFlow();
-    })().finally(() => { loginStartPromise = null; });
+      return doStartLoginFlow({ requestedAlias });
+    })().finally(() => {
+      loginStartPromise = null;
+      loginStartAlias = null;
+    });
     return loginStartPromise;
   }
 
-  async function doStartLoginFlow() {
+  async function doStartLoginFlow({ requestedAlias = '' } = {}) {
+    // 提前解析并快照 OAuth 客户端凭据，避免配置非法时先占端口或回调阶段读取到变更后的 client
+    const client = oauthClient(refreshConfigFromDisk());
     const { verifier, challenge } = generatePKCE();
     const state = randomBytes(24).toString('base64url');
     const flow = {
       status: 'pending',
       exchanging: false,
+      requestedAlias,
+      oauthClient: client,
       state,
       verifier,
       redirectUri: '',
       authUrl: '',
+      alias: undefined,
+      action: undefined,
       email: undefined,
       projectId: undefined,
       error: undefined,
@@ -289,14 +518,14 @@ export function createGateway({ config: initialConfig }) {
 
     const handler = async (req, res) => {
       let url;
-      try { url = new URL(req.url || '/', 'http://localhost'); } catch { sendJson(res, 400, { error: 'bad request' }); return; }
-      if (req.method !== 'GET' && req.method !== 'HEAD') {
-        res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8' });
+      try { url = new URL(req.url || '/', 'http://localhost'); } catch { sendJson(res, 400, { error: 'bad request' }, { Connection: 'close' }); return; }
+      if (req.method !== 'GET') {
+        res.writeHead(405, { 'Content-Type': 'text/plain; charset=utf-8', Connection: 'close' });
         res.end('Method Not Allowed');
         return;
       }
       if (url.pathname !== OAUTH_CALLBACK_PATH) {
-        res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8', Connection: 'close' });
         res.end(htmlPage('未找到', '这不是 Antigravity OAuth 回调地址。'));
         return;
       }
@@ -305,60 +534,74 @@ export function createGateway({ config: initialConfig }) {
       const returnedState = url.searchParams.get('state');
       if (providerError) {
         if (!returnedState || returnedState !== flow.state) {
-          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' });
           res.end(htmlPage('登录失败', 'OAuth 回调 state 不匹配'));
           return;
         }
         const message = `OAuth 错误：${providerError.slice(0, 200)}`;
         flow.status = 'failed';
         flow.error = message;
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' });
         res.end(htmlPage('登录失败', message));
-        closeCurrentLogin({ reset: false });
+        closeFlow(flow, { resetGlobal: false, force: false });
         return;
       }
       if (!code || !returnedState) {
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' });
         res.end(htmlPage('登录失败', 'OAuth 回调缺少 code 或 state'));
         return;
       }
       if (returnedState !== flow.state) {
-        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' });
         res.end(htmlPage('登录失败', 'OAuth state 不匹配'));
         return;
       }
       if (flow.exchanging || flow.status !== 'pending') {
-        res.writeHead(409, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.writeHead(409, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' });
         res.end(htmlPage('登录已处理', '这个登录回调已经处理过了，请回到 ZCode 查看状态。'));
         return;
       }
       flow.exchanging = true;
       try {
-        const credentials = await exchangeAuthorizationCode({ code, verifier: flow.verifier, redirectUri: flow.redirectUri });
+        const credentials = await exchangeAuthorizationCode({
+          code,
+          verifier: flow.verifier,
+          redirectUri: flow.redirectUri,
+          client: flow.oauthClient,
+        });
         if (loginFlow !== flow || flow.status !== 'pending') {
           throw new Error('登录已取消');
         }
-        writeJsonAtomic(credentialPath(), credentials, 0o600);
+        const saved = upsertAccountLogin(credentials, {
+          requestedAlias: flow.requestedAlias,
+          defaultEnabledModels: DEFAULT_ENABLED_MODELS,
+        });
+        clearCooldown({ accountAlias: saved.alias });
         clearAuthCache();
+        clearClientCaches();
+        cachedCatalogByAlias.delete(saved.alias);
+        syncMemoryConfigAfterAccountChange();
         flow.status = 'completed';
-        flow.email = credentials.email;
-        flow.projectId = credentials.projectId;
+        flow.alias = saved.alias;
+        flow.action = saved.action;
+        flow.email = saved.account.email || undefined;
+        flow.projectId = saved.account.projectId || undefined;
         flow.error = undefined;
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(htmlPage('登录完成', 'Google 账号授权已完成，可以关闭此页面并回到 ZCode。'));
+        gwLogInfo('auth', `OAuth login ${saved.action} account=${saved.alias} project=${flow.projectId || 'unknown'}`);
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' });
+        res.end(htmlPage('登录完成', `Google 账号授权已完成（档案：${saved.alias}），可以关闭此页面并回到 ZCode。`));
       } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        gwLogError('auth', `OAuth callback failed: ${msg}`);
         if (flow.status === 'pending') {
           flow.status = 'failed';
-          flow.error = error instanceof Error ? error.message : String(error);
+          flow.error = msg;
         }
-        res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-        res.end(htmlPage('登录失败', error instanceof Error ? error.message : String(error)));
+        res.writeHead(500, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'close' });
+        res.end(htmlPage('登录失败', msg));
       } finally {
         flow.exchanging = false;
-        if (flow.timer) clearTimeout(flow.timer);
-        if (flow.server) {
-          try { flow.server.close(); } catch { /* ignore */ }
-        }
+        closeFlow(flow, { resetGlobal: false, force: false });
       }
     };
 
@@ -376,7 +619,6 @@ export function createGateway({ config: initialConfig }) {
     }
     flow.server = server;
     flow.redirectUri = `http://127.0.0.1:${boundPort}${OAUTH_CALLBACK_PATH}`;
-    const client = oauthClient();
     const params = new URLSearchParams({
       client_id: client.id,
       response_type: 'code',
@@ -394,7 +636,7 @@ export function createGateway({ config: initialConfig }) {
         flow.status = 'failed';
         flow.error = 'OAuth 登录超时';
       }
-      closeCurrentLogin({ reset: false });
+      closeFlow(flow, { resetGlobal: false });
     }, LOGIN_TIMEOUT_MS);
     loginFlow = flow;
     return {
@@ -416,7 +658,16 @@ export function createGateway({ config: initialConfig }) {
       sendGoogleError(res, error.statusCode || 400, error.message);
       return;
     }
-    if (!getModel(modelId)) {
+    let resolvedModel;
+    try {
+      resolvedModel = resolveKnownModel(modelId);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      gwLogError('config_error', `gemini resolve model=${modelId}: ${message}`);
+      sendGoogleError(res, 500, message);
+      return;
+    }
+    if (!resolvedModel) {
       sendGoogleError(res, 404, `未知模型：${modelId}`);
       return;
     }
@@ -426,18 +677,25 @@ export function createGateway({ config: initialConfig }) {
     res.on('close', onClose);
     let upstream;
     try {
-      upstream = await streamAntigravityGemini({ body, modelId, abortSignal: abort.signal });
+      const discovered = getActiveDiscoveredModels();
+      const extraModels = resolvedModel.source === 'discovered' && !discovered.some((m) => m.id === resolvedModel.id)
+        ? [...discovered, resolvedModel]
+        : discovered;
+      upstream = await streamAntigravityGemini({ body, modelId, abortSignal: abort.signal, discoveredModels: extraModels });
     } catch (error) {
-      const status = error instanceof AuthError ? 401
+      const status = error instanceof AuthError ? (error.status || 401)
         : error instanceof AntigravityHttpError ? (error.status >= 400 && error.status <= 599 ? error.status : 502)
           : 500;
+      const category = error?.category || 'gemini_error';
       const message = error instanceof Error ? error.message : String(error);
-      console.error(`[gateway] gemini error (${status}): ${message}`);
+      gwLogError(category, `gemini model=${modelId} status=${status}: ${message}`);
       sendGoogleError(res, status, message);
       req.off('aborted', onClose);
       res.off('close', onClose);
       return;
     }
+    let reader = null;
+    let streamCompleted = false;
     try {
       const parseAll = async () => {
         const text = await upstream.response.text();
@@ -453,6 +711,7 @@ export function createGateway({ config: initialConfig }) {
       if (action === 'generateContent') {
         const chunks = await parseAll();
         const message = mergeGeminiChunks(chunks);
+        streamCompleted = true;
         sendJson(res, 200, message);
         return;
       }
@@ -462,8 +721,9 @@ export function createGateway({ config: initialConfig }) {
         Connection: 'keep-alive',
         'X-Accel-Buffering': 'no',
       });
-      const reader = upstream.response.body?.getReader();
+      reader = upstream.response.body?.getReader() || null;
       if (!reader) {
+        streamCompleted = true;
         res.end();
         return;
       }
@@ -482,7 +742,7 @@ export function createGateway({ config: initialConfig }) {
             const parsed = parseAntigravitySseLine(line);
             if (!parsed || parsed._done) continue;
             const chunk = unwrapAntigravityGeminiChunk(parsed, upstream.toolNameMap);
-            if (chunk && !res.writableEnded) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+            if (chunk && !res.writableEnded && !res.destroyed) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
           }
         }
         buffer += decoder.decode();
@@ -490,27 +750,36 @@ export function createGateway({ config: initialConfig }) {
           const parsed = parseAntigravitySseLine(buffer.trimEnd());
           if (parsed && !parsed._done) {
             const chunk = unwrapAntigravityGeminiChunk(parsed, upstream.toolNameMap);
-            if (chunk && !res.writableEnded) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+            if (chunk && !res.writableEnded && !res.destroyed) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
           }
         }
+        streamCompleted = true;
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.error(`[gateway] gemini stream error: ${message}`);
-        if (!res.writableEnded) {
-          const status = Number(error?.status);
-          const code = status >= 400 && status <= 599 ? status : 500;
-          res.write(`data: ${JSON.stringify({ error: { code, message, status: googleStatusName(code) } })}\n\n`);
+        if (!abort.signal.aborted) {
+          const message = error instanceof Error ? error.message : String(error);
+          gwLogError('stream_error', `gemini stream model=${modelId}: ${message}`);
+          if (!res.writableEnded && !res.destroyed) {
+            const status = Number(error?.status);
+            const code = status >= 400 && status <= 599 ? status : 500;
+            res.write(`data: ${JSON.stringify({ error: { code, message, status: googleStatusName(code) } })}\n\n`);
+          }
         }
       }
-      if (!res.writableEnded) res.end();
+      if (!res.writableEnded && !res.destroyed) res.end();
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.error(`[gateway] gemini response error: ${message}`);
-      const status = Number(error?.status);
-      const finalStatus = status >= 400 && status <= 599 ? status : 502;
-      if (!res.headersSent) sendGoogleError(res, finalStatus, message);
-      else if (!res.writableEnded) res.end();
+      if (!abort.signal.aborted) {
+        const message = error instanceof Error ? error.message : String(error);
+        gwLogError('response_error', `gemini response model=${modelId}: ${message}`);
+        const status = Number(error?.status);
+        const finalStatus = status >= 400 && status <= 599 ? status : 502;
+        if (!res.headersSent) sendGoogleError(res, finalStatus, message);
+        else if (!res.writableEnded && !res.destroyed) res.end();
+      }
     } finally {
+      if (!streamCompleted) {
+        try { reader?.cancel()?.catch(() => {}); } catch { /* ignore */ }
+        if (!abort.signal.aborted) abort.abort();
+      }
       req.off('aborted', onClose);
       res.off('close', onClose);
     }
@@ -519,24 +788,67 @@ export function createGateway({ config: initialConfig }) {
   async function handleAdmin(req, res, url) {
     const pathname = url.pathname;
     if (pathname === '/admin/status' && req.method === 'GET') {
+      const cfg = refreshConfigFromDisk();
       const credentials = readCredentials();
+      const accounts = listAccounts();
+      const alias = credentials?.alias || '';
+      let oauthInfo;
+      try {
+        oauthInfo = { source: oauthClient(cfg).source };
+      } catch (error) {
+        oauthInfo = { source: 'invalid', error: error instanceof Error ? error.message : String(error) };
+      }
       sendJson(res, 200, {
         ok: true,
         credentials: credentialSummary(credentials),
+        accounts,
+        cooldown: alias ? getCooldownSummary(alias) : { alias: '', account: null, models: {} },
         login: loginStatusPublic(),
-        config: {
-          providerId: config.providerId,
-          providerName: config.providerName,
-          port: config.port,
-          enabledModels: config.enabledModels,
+        oauth: oauthInfo,
+        clientIdentity: clientIdentitySummary(cfg),
+        config: sanitizeConfigForDisplay({
+          ...cfg,
+          enabledModels: currentEnabledModels(),
+        }),
+        gateway: {
+          pid: process.pid,
+          port: cfg.port,
+          version: VERSION,
+          proxy: currentDaemonProxySummary(),
         },
-        gateway: { pid: process.pid, port: config.port, version: VERSION },
       });
       return;
     }
     if (pathname === '/admin/login/start' && req.method === 'POST') {
-      const info = await startLoginFlow();
-      sendJson(res, 200, { ok: true, ...info });
+      let body = {};
+      try {
+        body = parseJsonBody(await readBody(req, 64 * 1024));
+      } catch (error) {
+        sendJson(res, error.statusCode || 400, { ok: false, error: error.message });
+        return;
+      }
+      let validatedAlias = '';
+      if (body.accountAlias !== undefined && body.accountAlias !== null && body.accountAlias !== '') {
+        if (typeof body.accountAlias !== 'string') {
+          sendJson(res, 400, { ok: false, error: 'accountAlias 必须是字符串' });
+          return;
+        }
+        try {
+          validatedAlias = validateAlias(body.accountAlias);
+        } catch (error) {
+          sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) });
+          return;
+        }
+      }
+      try {
+        const info = await startLoginFlow({ accountAlias: validatedAlias });
+        sendJson(res, 200, { ok: true, ...info });
+      } catch (error) {
+        const status = Number.isInteger(error?.statusCode) ? error.statusCode : 500;
+        const msg = error instanceof Error ? error.message : String(error);
+        gwLogError('auth', `login start failed: ${msg}`);
+        sendJson(res, status, { ok: false, error: msg });
+      }
       return;
     }
     if (pathname === '/admin/login/status' && req.method === 'GET') {
@@ -552,27 +864,202 @@ export function createGateway({ config: initialConfig }) {
       return;
     }
     if (pathname === '/admin/logout' && req.method === 'POST') {
-      deleteCredentials();
-      clearAuthCache();
-      cachedCatalog = null;
-      if (loginFlow) {
-        closeCurrentLogin({ reset: true });
+      let body = {};
+      try {
+        body = parseJsonBody(await readBody(req, 64 * 1024));
+      } catch (error) {
+        sendJson(res, error.statusCode || 400, { ok: false, error: error.message });
+        return;
       }
-      sendJson(res, 200, { ok: true, ...loginStatusPublic() });
+      if (body.alias !== undefined && body.alias !== null && typeof body.alias !== 'string') {
+        sendJson(res, 400, { ok: false, error: 'alias 必须是字符串' });
+        return;
+      }
+      const explicitAlias = typeof body.alias === 'string' ? body.alias.trim() : '';
+      const removed = removeAccount(explicitAlias, { allowActiveFallback: !explicitAlias });
+      if (removed.removed) {
+        if (removed.alias) {
+          clearCooldown({ accountAlias: removed.alias });
+          cachedCatalogByAlias.delete(removed.alias);
+        }
+        clearAuthCache();
+        clearClientCaches();
+        if (loginFlow) closeCurrentLogin({ reset: true });
+        syncMemoryConfigAfterAccountChange();
+      }
+      sendJson(res, 200, { ok: true, ...removed, ...loginStatusPublic() });
+      return;
+    }
+    if (pathname === '/admin/accounts' && req.method === 'GET') {
+      const accounts = listAccounts().map((acc) => ({
+        ...acc,
+        cooldown: getCooldownSummary(acc.alias),
+      }));
+      sendJson(res, 200, { ok: true, active: activeAlias(), accounts });
+      return;
+    }
+    if (pathname === '/admin/accounts/use' && req.method === 'POST') {
+      let body;
+      try {
+        body = parseJsonBody(await readBody(req, 64 * 1024));
+      } catch (error) {
+        sendJson(res, error.statusCode || 400, { ok: false, error: error.message });
+        return;
+      }
+      try {
+        const switched = switchActiveAccount(body.alias);
+        if (switched.previous) cachedCatalogByAlias.delete(switched.previous);
+        cachedCatalogByAlias.delete(switched.active);
+        clearAuthCache();
+        clearClientCaches();
+        syncMemoryConfigAfterAccountChange();
+        gwLogInfo('account', `switched active account ${switched.previous || 'none'} -> ${switched.active}`);
+        sendJson(res, 200, {
+          ok: true,
+          previous: switched.previous,
+          active: switched.active,
+          changed: switched.changed,
+          account: {
+            alias: switched.account.alias,
+            email: switched.account.email || undefined,
+            projectId: switched.account.projectId || undefined,
+            enabledModels: switched.account.enabledModels,
+          },
+        });
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) });
+      }
+      return;
+    }
+    if (pathname === '/admin/accounts/rename' && req.method === 'POST') {
+      let body;
+      try {
+        body = parseJsonBody(await readBody(req, 64 * 1024));
+      } catch (error) {
+        sendJson(res, error.statusCode || 400, { ok: false, error: error.message });
+        return;
+      }
+      try {
+        const renamed = renameAccount(body.from, body.to);
+        renameCooldownAccount(renamed.from, renamed.to);
+        if (cachedCatalogByAlias.has(renamed.from)) {
+          cachedCatalogByAlias.set(renamed.to, cachedCatalogByAlias.get(renamed.from));
+          cachedCatalogByAlias.delete(renamed.from);
+        }
+        clearAuthCache();
+        clearClientCaches();
+        syncMemoryConfigAfterAccountChange();
+        sendJson(res, 200, { ok: true, from: renamed.from, to: renamed.to, active: renamed.active });
+      } catch (error) {
+        sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) });
+      }
+      return;
+    }
+    if (pathname === '/admin/accounts/remove' && req.method === 'POST') {
+      let body;
+      try {
+        body = parseJsonBody(await readBody(req, 64 * 1024));
+      } catch (error) {
+        sendJson(res, error.statusCode || 400, { ok: false, error: error.message });
+        return;
+      }
+      const targetAlias = typeof body.alias === 'string' ? body.alias.trim() : '';
+      if (!targetAlias) {
+        sendJson(res, 400, { ok: false, error: 'alias 不能为空' });
+        return;
+      }
+      const removed = removeAccount(targetAlias, { allowActiveFallback: false });
+      if (!removed.removed) {
+        sendJson(res, 404, { ok: false, error: `账号档案 "${targetAlias}" 不存在` });
+        return;
+      }
+      clearCooldown({ accountAlias: removed.alias });
+      cachedCatalogByAlias.delete(removed.alias);
+      clearAuthCache();
+      clearClientCaches();
+      syncMemoryConfigAfterAccountChange();
+      sendJson(res, 200, { ok: true, ...removed });
+      return;
+    }
+    if (pathname === '/admin/cooldown' && req.method === 'GET') {
+      const all = url.searchParams.get('all') === '1';
+      const rawAlias = (url.searchParams.get('account') || '').trim();
+      const alias = rawAlias ? (getAccount(rawAlias)?.alias || rawAlias) : activeAlias();
+      const summary = all || !alias ? getCooldownSummary() : getCooldownSummary(alias);
+      sendJson(res, 200, { ok: true, active: activeAlias(), cooldown: summary });
+      return;
+    }
+    if (pathname === '/admin/cooldown/clear' && req.method === 'POST') {
+      let body = {};
+      try {
+        body = parseJsonBody(await readBody(req, 64 * 1024));
+      } catch (error) {
+        sendJson(res, error.statusCode || 400, { ok: false, error: error.message });
+        return;
+      }
+      const clearAll = Boolean(body.all);
+      const rawAlias = typeof body.accountAlias === 'string' ? body.accountAlias.trim() : '';
+      const accountAlias = clearAll ? '' : (rawAlias ? (getAccount(rawAlias)?.alias || rawAlias) : activeAlias());
+      const modelId = typeof body.modelId === 'string' ? body.modelId.trim() : '';
+      const result = clearCooldown({ accountAlias, modelId, all: clearAll });
+      sendJson(res, 200, { ok: true, ...result, accountAlias: accountAlias || undefined, modelId: modelId || undefined });
       return;
     }
     if (pathname === '/admin/quota' && req.method === 'GET') {
       try {
-        const quota = await fetchAccountQuota();
-        cachedCatalog = quota.catalogModels || cachedCatalog;
+        const force = url.searchParams.get('force') === '1';
+        const quota = await fetchAccountQuota({ force });
+        if (quota.accountAlias && Array.isArray(quota.catalogModels) && quota.catalogModels.length) {
+          const entry = {
+            catalogModels: quota.catalogModels,
+            discoveredModels: quota.discoveredModels || [],
+            fetchedAt: Date.now(),
+          };
+          cachedCatalogByAlias.set(quota.accountAlias, entry);
+          writeAccountCache(quota.accountAlias, entry);
+        }
         sendJson(res, 200, { ok: true, quota });
       } catch (error) {
-        const status = error instanceof AuthError ? 401 : error instanceof AntigravityHttpError && error.status >= 400 ? error.status : 502;
-        sendJson(res, status, { ok: false, error: error instanceof Error ? error.message : String(error) });
+        const status = error instanceof AuthError ? (error.status || 401)
+          : error instanceof AntigravityHttpError && error.status >= 400 ? error.status : 502;
+        const category = error?.category || 'upstream_error';
+        const message = error instanceof Error ? error.message : String(error);
+        gwLogError(category, `quota error (${status}): ${message}`);
+        sendJson(res, status, { ok: false, error: message, category });
       }
       return;
     }
     if (pathname === '/admin/models' && (req.method === 'GET' || req.method === 'POST')) {
+      const alias = activeAlias();
+      const force = url.searchParams.get('force') === '1';
+      let catalogError;
+      let catalogErrorCategory;
+      let hydratedEntry = null;
+      const hydrateCatalogFromUpstream = async (forceRefresh = false) => {
+        if (!readCredentials()) return null;
+        try {
+          const context = await ensureAccessContext({ accountAlias: alias || undefined });
+          const catalog = await fetchCatalog(context.token, context.projectId, {
+            force: forceRefresh,
+            accountAlias: context.accountAlias,
+          });
+          const entry = {
+            catalogModels: catalog.models,
+            discoveredModels: catalog.discoveredModels,
+            fetchedAt: Date.now(),
+          };
+          cachedCatalogByAlias.set(context.accountAlias, entry);
+          writeAccountCache(context.accountAlias, entry);
+          hydratedEntry = entry;
+          return entry;
+        } catch (error) {
+          catalogError = error instanceof Error ? error.message : String(error);
+          catalogErrorCategory = error?.category || 'upstream_error';
+          gwLogError(catalogErrorCategory, `catalog fetch failed account=${alias}: ${catalogError}`);
+          return null;
+        }
+      };
+
       if (req.method === 'POST') {
         let body;
         try {
@@ -585,41 +1072,59 @@ export function createGateway({ config: initialConfig }) {
           sendJson(res, 400, { ok: false, error: 'enabledModels 必须是数组' });
           return;
         }
-        const ids = [];
+        let discovered = getActiveDiscoveredModels();
+        const currentEnabled = new Set(currentEnabledModels());
+        const requestedIds = [];
         for (const raw of body.enabledModels) {
           const id = String(raw || '').trim();
-          if (!id) continue;
-          if (!getModel(id)) {
+          if (id && !requestedIds.includes(id)) requestedIds.push(id);
+        }
+        const hasUnknown = requestedIds.some((id) => !getModel(id, discovered) && !currentEnabled.has(id));
+        if (hasUnknown && readCredentials()) {
+          // 遇到本地未知模型时强制绕过 30 分钟目录缓存拉取一次上游，避免新发布模型被旧缓存拒认
+          const fresh = await hydrateCatalogFromUpstream(true);
+          if (fresh) discovered = fresh.discoveredModels || [];
+        }
+        const currentAlias = activeAlias();
+        if (alias && currentAlias !== alias) {
+          sendJson(res, 409, { ok: false, error: '操作期间激活账号已变更，请重试' });
+          return;
+        }
+        for (const id of requestedIds) {
+          if (!getModel(id, discovered) && !currentEnabled.has(id)) {
             sendJson(res, 400, { ok: false, error: `未知模型：${id}` });
             return;
           }
-          if (!ids.includes(id)) ids.push(id);
         }
-        const saved = updatePluginConfig({ enabledModels: ids });
-        config = { ...config, enabledModels: saved.enabledModels };
-      }
-      let catalogModels = cachedCatalog;
-      let catalogError;
-      if (readCredentials()) {
+        let savedEnabled;
         try {
-          const context = await ensureAccessContext();
-          const catalog = await fetchCatalog(context.token, context.projectId, { force: false });
-          catalogModels = catalog.models;
-          cachedCatalog = catalog.models;
-          writeJsonAtomic(cachePath(), { catalogModels, fetchedAt: Date.now() }, 0o600);
+          savedEnabled = updateAccountEnabledModels(currentAlias, requestedIds);
         } catch (error) {
-          catalogError = error instanceof Error ? error.message : String(error);
-          if (!catalogModels) {
-            const disk = readJsonSafe(cachePath(), null);
-            if (Array.isArray(disk?.catalogModels)) catalogModels = disk.catalogModels;
-          }
+          sendJson(res, 400, { ok: false, error: error instanceof Error ? error.message : String(error) });
+          return;
         }
+        config = { ...refreshConfigFromDisk(), enabledModels: savedEnabled };
       }
+
+      const finalAlias = activeAlias();
+      const cached = hydratedEntry || getCachedCatalogForAlias(finalAlias);
+      let catalogModels = cached?.catalogModels || null;
+      const shouldFetchUpstream = readCredentials() && (
+        req.method === 'GET'
+        || force
+        || (!hydratedEntry && !isCatalogFresh(cached))
+      );
+      if (shouldFetchUpstream) {
+        const fresh = await hydrateCatalogFromUpstream(force);
+        if (fresh) catalogModels = fresh.catalogModels;
+      }
+      const enabledModels = currentEnabledModels();
       sendJson(res, 200, {
         ok: true,
-        models: buildModelList(config, catalogModels),
-        enabledModels: config.enabledModels,
-        ...(catalogError ? { catalogError } : {}),
+        accountAlias: finalAlias || undefined,
+        models: buildModelList(enabledModels, catalogModels),
+        enabledModels,
+        ...(catalogError ? { catalogError, catalogErrorCategory } : {}),
       });
       return;
     }
@@ -639,7 +1144,8 @@ export function createGateway({ config: initialConfig }) {
       sendError(res, 400, 'invalid_request_error', '缺少 model');
       return;
     }
-    if (!getModel(modelId)) {
+    const resolvedModel = resolveKnownModel(modelId);
+    if (!resolvedModel) {
       sendError(res, 400, 'invalid_request_error', `未知模型：${modelId}`);
       return;
     }
@@ -657,25 +1163,33 @@ export function createGateway({ config: initialConfig }) {
 
     let upstream;
     try {
-      upstream = await streamAntigravityMessages({ body, modelId, abortSignal: abort.signal });
+      const discovered = getActiveDiscoveredModels();
+      const extraModels = resolvedModel.source === 'discovered' && !discovered.some((m) => m.id === resolvedModel.id)
+        ? [...discovered, resolvedModel]
+        : discovered;
+      upstream = await streamAntigravityMessages({ body, modelId, abortSignal: abort.signal, discoveredModels: extraModels });
     } catch (error) {
-      const status = error instanceof AuthError ? 401
+      const status = error instanceof AuthError ? (error.status || 401)
         : error instanceof AntigravityHttpError ? (error.status >= 400 && error.status <= 599 ? error.status : 502)
           : 500;
       const type = anthropicErrorTypeForStatus(status);
+      const category = error?.category || 'messages_error';
       const message = error instanceof Error ? error.message : String(error);
-      console.error(`[gateway] messages error (${status}): ${message}`);
+      gwLogError(category, `messages model=${modelId} status=${status}: ${message}`);
       sendError(res, status, type, message);
       req.off('aborted', onClose);
       res.off('close', onClose);
       return;
     }
 
+    let reader = null;
+    let streamCompleted = false;
     try {
       if (!stream) {
         const text = await upstream.response.text();
         const events = antigravityTextToEvents(text, { modelId, toolNameMap: upstream.toolNameMap });
         const message = eventsToAnthropicMessage(events, { fallbackModel: modelId });
+        streamCompleted = true;
         sendJson(res, 200, message);
         return;
       }
@@ -687,7 +1201,7 @@ export function createGateway({ config: initialConfig }) {
         'X-Accel-Buffering': 'no',
       });
       const writeEvent = (event, data) => {
-        if (res.writableEnded) return;
+        if (res.writableEnded || res.destroyed) return;
         res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
       };
       const emitter = createAnthropicEmitter({
@@ -695,9 +1209,10 @@ export function createGateway({ config: initialConfig }) {
         toolNameMap: upstream.toolNameMap,
         onEvent: writeEvent,
       });
-      const reader = upstream.response.body?.getReader();
+      reader = upstream.response.body?.getReader() || null;
       if (!reader) {
         emitter.finish();
+        streamCompleted = true;
         res.end();
         return;
       }
@@ -719,34 +1234,43 @@ export function createGateway({ config: initialConfig }) {
         buffer += decoder.decode();
         if (buffer.trim()) emitter.feedLine(buffer.trimEnd());
         emitter.finish();
+        streamCompleted = true;
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        console.error(`[gateway] stream error: ${message}`);
-        const status = Number(error?.status);
-        const event = {
-          type: 'error',
-          error: {
-            type: anthropicErrorTypeForStatus(status >= 400 && status <= 599 ? status : 500),
-            message,
-          },
-        };
-        writeEvent('error', event);
+        if (!abort.signal.aborted) {
+          const message = error instanceof Error ? error.message : String(error);
+          gwLogError('stream_error', `messages stream model=${modelId}: ${message}`);
+          const status = Number(error?.status);
+          const event = {
+            type: 'error',
+            error: {
+              type: anthropicErrorTypeForStatus(status >= 400 && status <= 599 ? status : 500),
+              message,
+            },
+          };
+          writeEvent('error', event);
+        }
       }
-      if (!res.writableEnded) res.end();
+      if (!res.writableEnded && !res.destroyed) res.end();
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      console.error(`[gateway] response error: ${message}`);
-      const status = Number(error?.status);
-      const finalStatus = status >= 400 && status <= 599 ? status : 502;
-      if (!res.headersSent) sendError(res, finalStatus, anthropicErrorTypeForStatus(finalStatus), message);
-      else if (!res.writableEnded) {
-        res.write(`event: error\ndata: ${JSON.stringify({
-          type: 'error',
-          error: { type: anthropicErrorTypeForStatus(finalStatus), message },
-        })}\n\n`);
-        res.end();
+      if (!abort.signal.aborted) {
+        const message = error instanceof Error ? error.message : String(error);
+        gwLogError('response_error', `messages response model=${modelId}: ${message}`);
+        const status = Number(error?.status);
+        const finalStatus = status >= 400 && status <= 599 ? status : 502;
+        if (!res.headersSent) sendError(res, finalStatus, anthropicErrorTypeForStatus(finalStatus), message);
+        else if (!res.writableEnded && !res.destroyed) {
+          res.write(`event: error\ndata: ${JSON.stringify({
+            type: 'error',
+            error: { type: anthropicErrorTypeForStatus(finalStatus), message },
+          })}\n\n`);
+          res.end();
+        }
       }
     } finally {
+      if (!streamCompleted) {
+        try { reader?.cancel()?.catch(() => {}); } catch { /* ignore */ }
+        if (!abort.signal.aborted) abort.abort();
+      }
       req.off('aborted', onClose);
       res.off('close', onClose);
     }
@@ -760,14 +1284,15 @@ export function createGateway({ config: initialConfig }) {
       sendError(res, 400, 'invalid_request_error', '无效 URL');
       return;
     }
+    const cfg = refreshConfigFromDisk();
     if (req.method === 'GET' && url.pathname === '/health') {
       const challenge = url.searchParams.get('challenge') || '';
-      const body = { ok: true, service: 'zcode-antigravity-gateway', version: VERSION, pid: process.pid, port: config.port };
-      if (challenge) body.proof = healthProof(config.apiKey, challenge);
+      const body = { ok: true, service: 'zcode-antigravity-gateway', version: VERSION, pid: process.pid, port: cfg.port };
+      if (challenge) body.proof = healthProof(cfg.apiKey, challenge);
       sendJson(res, 200, body);
       return;
     }
-    if (!apiKeyMatches(req, config.apiKey, url)) {
+    if (!apiKeyMatches(req, cfg.apiKey, url)) {
       const googlePath = /^\/(?:v1beta\/)?models(?:\/|$)/.test(url.pathname);
       if (googlePath) sendGoogleError(res, 401, '本地网关密钥无效');
       else sendError(res, 401, 'authentication_error', '本地网关密钥无效');
@@ -783,8 +1308,10 @@ export function createGateway({ config: initialConfig }) {
         return;
       }
       if ((url.pathname === '/v1beta/models' || url.pathname === '/v1beta/models/') && req.method === 'GET') {
-        const enabled = new Set(config.enabledModels || []);
-        const models = CLIENT_MODELS.filter((m) => enabled.has(m.id)).map((m) => ({
+        const enabledModels = currentEnabledModels();
+        const cached = getCachedCatalogForAlias(activeAlias());
+        const list = buildModelList(enabledModels, cached?.catalogModels || null);
+        const models = list.filter((m) => m.enabled).map((m) => ({
           name: `models/${m.id}`,
           displayName: m.name,
           description: m.name,
@@ -813,8 +1340,10 @@ export function createGateway({ config: initialConfig }) {
         return;
       }
       if (url.pathname === '/v1/models' && req.method === 'GET') {
-        const enabled = new Set(config.enabledModels || []);
-        const data = CLIENT_MODELS.filter((m) => enabled.has(m.id)).map((m) => ({
+        const enabledModels = currentEnabledModels();
+        const cached = getCachedCatalogForAlias(activeAlias());
+        const list = buildModelList(enabledModels, cached?.catalogModels || null);
+        const data = list.filter((m) => m.enabled).map((m) => ({
           id: m.id,
           type: 'model',
           display_name: m.name,
@@ -827,7 +1356,7 @@ export function createGateway({ config: initialConfig }) {
       }
       sendError(res, 404, 'not_found_error', `未找到路由：${req.method} ${url.pathname}`);
     } catch (error) {
-      console.error(`[gateway] unhandled error: ${error?.stack || error}`);
+      gwLogError('unhandled', error?.stack || String(error));
       if (!res.headersSent) sendError(res, 500, 'api_error', error instanceof Error ? error.message : String(error));
       else if (!res.writableEnded) res.end();
     }
@@ -835,17 +1364,17 @@ export function createGateway({ config: initialConfig }) {
 
   return {
     handler,
-    getConfig: () => config,
+    getConfig: () => refreshConfigFromDisk(),
     getLoginFlow: () => loginFlow,
     close: () => closeCurrentLogin({ reset: true }),
   };
 }
 
-export async function runGateway({ port, callbackPort } = {}) {
+export async function runGateway({ port } = {}) {
   const config = loadPluginConfig() || ensurePluginConfig();
   if (!config.apiKey) throw new Error('插件配置缺少 apiKey');
   const listenPort = Number(port) || config.port;
-  const gateway = createGateway({ config: { ...config, port: listenPort } });
+  const gateway = createGateway({ config: { ...config, port: listenPort }, reloadFromDisk: true });
   const server = http.createServer(gateway.handler);
   await new Promise((resolve, reject) => {
     const onError = (error) => { server.off('listening', onListening); reject(error); };
@@ -856,7 +1385,7 @@ export async function runGateway({ port, callbackPort } = {}) {
   });
   const startedAt = new Date().toISOString();
   writeJsonAtomic(statePath(), { pid: process.pid, port: listenPort, startedAt, version: VERSION }, 0o600);
-  console.log(`[gateway] listening on http://127.0.0.1:${listenPort} (pid ${process.pid})`);
+  logInfo('gateway', `listening on http://127.0.0.1:${listenPort} (pid ${process.pid}, version ${VERSION})`);
 
   const shutdown = async () => {
     try {

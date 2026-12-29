@@ -1,6 +1,6 @@
 ---
-description: 登录 Google Antigravity 账号（OAuth，浏览器授权）；/agy-login --logout 退出当前账号。
-argument-hint: [--logout] [--no-browser] [--wait 秒]
+description: 登录 Google Antigravity 账号（OAuth，按邮箱自动匹配或新建档案；支持 --account <别名>、--logout 退出）。
+argument-hint: [--account <别名>] [--logout] [--no-browser] [--wait 秒]
 allowed-tools: Bash(ls:*), Bash(tail:*), Bash(sh:*), Bash(for /d:*)
 ---
 
@@ -31,5 +31,5 @@ for /d %M in ("%USERPROFILE%\.zcode\cli\plugins\cache\*") do @for /d %V in ("%M\
 
 - 命令会打印 Google 授权链接并尝试打开浏览器。出现 `等待授权超时` 时，告诉用户完成浏览器里的授权后回复继续，然后运行 `<CLI> status --no-quota` 或 `/agy-sync`。
 - 登录成功但供应商配置还没写入时，提示用户运行 `/agy-sync`（或 `/agy-setup` 一次完成）。
-- 带 `--logout`（或 `/agy logout`）只退出账号，不删除 ZCode 里已写入的供应商配置；要删除配置用 `/agy unsync`。
+- 带 `--logout`（或 `/agy logout [别名]`）只退出账号，不删除 ZCode 里已写入的供应商配置；要删除配置用 `/agy unsync`。多账号查看、手动切换、重命名或删除档案请用 `/agy-account`。
 - 失败时把错误原文告诉用户，不要省略。

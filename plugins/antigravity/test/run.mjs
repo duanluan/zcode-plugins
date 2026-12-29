@@ -83,17 +83,22 @@ function cleanupDir(dir) {
 
 // —— 模型目录 ——
 
-t('默认启用模型是四个 Gemini 4 模型，运行时 ID 映射正确', () => {
+t('默认启用模型含 Gemini Helium 与三个 Gemini 4 主力模型，运行时 ID 映射正确', () => {
   assert.deepEqual(configMod.DEFAULT_ENABLED_MODELS, [
+    'gemini-helium',
     'gemini-4-carbon',
     'gemini-4-neon',
     'gemini-4-hydrogen',
-    'gemini-4-argon',
   ]);
+  assert.equal(catalog.resolveStaticRuntimeModel(catalog.getModel('gemini-helium'), 'high'), 'gemini-helium-xhigh');
   assert.equal(catalog.resolveStaticRuntimeModel(catalog.getModel('gemini-4-carbon'), 'high'), 'gemini-4-carbon-high');
   assert.equal(catalog.resolveStaticRuntimeModel(catalog.getModel('gemini-4-neon'), 'high'), 'gemini-4-neon-xhigh');
   assert.equal(catalog.resolveStaticRuntimeModel(catalog.getModel('gemini-4-hydrogen'), 'low'), 'gemini-4-hydrogen-xhigh');
   assert.equal(catalog.resolveStaticRuntimeModel(catalog.getModel('gemini-4-argon'), 'xhigh'), 'gemini-4-argon-high');
+  const helium = catalog.getModel('gemini-helium');
+  assert.equal(helium.contextWindow, 1048576);
+  assert.equal(helium.maxTokens, 65536);
+  assert.deepEqual(helium.reasoningEfforts, ['low', 'medium', 'high', 'xhigh']);
   const carbon = catalog.getModel('gemini-4-carbon');
   assert.equal(carbon.contextWindow, 1048576);
   assert.equal(carbon.maxTokens, 65536);
@@ -101,14 +106,15 @@ t('默认启用模型是四个 Gemini 4 模型，运行时 ID 映射正确', () 
   assert.deepEqual(catalog.getModel('gemini-4-neon').reasoningEfforts, ['low', 'medium', 'high', 'xhigh']);
 });
 
-t('账号模型目录匹配 Gemini 4 运行时模型', () => {
+t('账号模型目录匹配 Gemini Helium 与 Gemini 4 运行时模型', () => {
   const models = {
+    'gemini-helium-xhigh': { displayName: 'Gemini Helium (XHigh)' },
     'gemini-4-carbon-high': { displayName: 'Gemini 4 Carbon (High)' },
     'gemini-4-neon-xhigh': { displayName: 'Gemini 4 Neon (XHigh)' },
     'gemini-4-hydrogen-xhigh': { displayName: 'Gemini 4 Hydrogen (XHigh)' },
     'gemini-4-argon-high': { displayName: 'Gemini 4 Argon (High)' },
   };
-  for (const model of catalog.CLIENT_MODELS.filter((m) => m.id.startsWith('gemini-4-'))) {
+  for (const model of catalog.CLIENT_MODELS.filter((m) => m.id === 'gemini-helium' || m.id.startsWith('gemini-4-'))) {
     const hits = catalog.availableModelMatches(models, model);
     assert.equal(hits.length, 1);
     assert.equal(hits[0].runtimeId, catalog.resolveStaticRuntimeModel(model, 'high'));
@@ -177,8 +183,9 @@ t('Gemini 请求转换：包装、角色、工具名、schema、签名、函数�
   assert.equal(modelParts[1].thoughtSignature, sig);
   // 第一个 functionCall 缺签名时补 skip 哨兵
   assert.equal(modelParts[2].thoughtSignature, 'skip_thought_signature_validator');
-  // 函数响应被归入 role=function，空函数名从调用补回，签名被去掉
-  const fnContent = p.request.contents.find((c) => c.role === 'function');
+  // 函数响应必须保持 role=user（Antigravity 拒绝 role=function），空函数名从调用补回，签名被去掉
+  assert.equal(p.request.contents.some((c) => c.role === 'function'), false);
+  const fnContent = p.request.contents.find((c) => c.role === 'user' && c.parts.some((part) => part.functionResponse));
   assert.ok(fnContent);
   const fr = fnContent.parts[0].functionResponse;
   assert.equal(fr.name, decl.name);
@@ -233,13 +240,15 @@ t('Gemini 请求转换：snake_case 输入与 Claude 签名规则', () => {
       { role: 'model', parts: [{ text: '', thought: true, thoughtSignature: 'sig' }, { function_call: { name: 'f', args: {} }, thought_signature: 'sig' }] },
       { role: 'user', parts: [{ text: 'hi' }] },
     ],
+    tools: [{ functionDeclarations: [{ name: 'f', parameters: { type: 'object' } }, { name: 'g', parameters: { type: 'object' } }] }],
     system_instruction: 'be nice',
     tool_config: { function_calling_config: { mode: 'ANY', allowed_function_names: ['f'] } },
   };
   const { request } = gemini.normalizeGeminiRequest(body, 'claude-sonnet-4-6');
   assert.deepEqual(request.systemInstruction, { parts: [{ text: 'be nice' }] });
-  assert.equal(request.toolConfig.functionCallingConfig.mode, 'ANY');
-  assert.equal(request.toolConfig.functionCallingConfig.allowedFunctionNames[0], 'f');
+  assert.equal(request.toolConfig.functionCallingConfig.mode, 'VALIDATED', 'Claude 降级 ANY 为 VALIDATED 避免后端 400');
+  assert.equal(request.toolConfig.functionCallingConfig.allowedFunctionNames, undefined);
+  assert.deepEqual(request.tools[0].functionDeclarations.map((d) => d.name), ['f'], 'allowedFunctionNames 收窄函数声明');
   const parts = request.contents[0].parts;
   assert.equal(parts.length, 1, 'Claude 目标是空思考块被丢掉，functionCall 签名被移除');
   assert.ok(parts[0].functionCall);
@@ -359,14 +368,16 @@ t('协议转换边界：schema、合并、工具响应顺序、thinking 与流�
       { role: 'user', parts: [{ functionResponse: { name: '', response: {} } }, { text: 'keep me' }] },
     ],
   }, 'gemini-4-carbon');
+  assert.equal(cli.request.contents.length, 2, '同轮函数响应与追加文本合并在同一 user 轮次内，不产生相邻 user');
   assert.equal(cli.request.contents[0].role, 'model');
-  assert.equal(cli.request.contents[1].role, 'function');
-  assert.ok(cli.request.contents.some((c) => c.role === 'user' && c.parts[0].text === 'keep me'));
+  assert.equal(cli.request.contents[1].role, 'user');
+  assert.equal(cli.request.contents[1].parts[0].functionResponse.name, 'f');
+  assert.equal(cli.request.contents[1].parts[1].text, 'keep me');
   const orphan = gemini.normalizeGeminiRequest({
-    contents: [{ role: 'user', parts: [{ functionResponse: { name: 'f', response: { result: 'x' } } }] }],
+    contents: [{ role: 'function', parts: [{ functionResponse: { name: 'f', response: { result: 'x' } } }] }],
   }, 'gemini-4-carbon');
   assert.equal(orphan.request.contents.length, 1);
-  assert.equal(orphan.request.contents[0].role, 'function');
+  assert.equal(orphan.request.contents[0].role, 'user');
 
   const body = {
     model: 'gemini-4-carbon',
@@ -391,7 +402,9 @@ t('协议转换边界：schema、合并、工具响应顺序、thinking 与流�
   const modelIndex = contents.findIndex((c) => c.role === 'model');
   const responseIndex = contents.findIndex((c) => c.parts.some((p) => p.functionResponse));
   const afterIndex = contents.findIndex((c) => c.parts.some((p) => p.text === 'after'));
-  assert.ok(modelIndex >= 0 && responseIndex > modelIndex && afterIndex > responseIndex);
+  assert.ok(modelIndex >= 0 && responseIndex > modelIndex && afterIndex === responseIndex, '同一 user 消息的 tool_result 与 text 合并在同一 user 轮次内');
+  const userTurnParts = contents[responseIndex].parts;
+  assert.ok(userTurnParts.findIndex((p) => p.functionResponse) < userTurnParts.findIndex((p) => p.text === 'after'));
   const toolSchema = built.payload.request.tools[0].functionDeclarations[0].parametersJsonSchema
     || built.payload.request.tools[0].functionDeclarations[0].parameters;
   assert.ok(toolSchema.$defs?.Choice?.anyOf?.length === 2);
@@ -1045,8 +1058,9 @@ t('配置 JSON 损坏时不覆盖原文件，状态 JSON 脱敏代理密码', ()
   const maskedDir = makeFakeHome((home) => {
     fs.writeFileSync(path.join(home, '.zcode', 'antigravity.json'), JSON.stringify({
       port: 49181,
-      apiKey: 'test-key',
+      apiKey: 'super-secret-local-key',
       proxy: 'http://user:secret-pass@127.0.0.1:7897',
+      oauthClient: { clientId: 'my-client-id', clientSecret: 'my-oauth-secret' },
       enabledModels: ['gemini-4-carbon'],
     }));
   });
@@ -1059,6 +1073,12 @@ t('配置 JSON 损坏时不覆盖原文件，状态 JSON 脱敏代理密码', ()
     const json = JSON.parse(out);
     assert.ok(!out.includes('secret-pass'));
     assert.ok(!out.includes('user:secret'));
+    assert.ok(!out.includes('super-secret-local-key'), 'apiKey 必须脱敏');
+    assert.ok(!out.includes('my-oauth-secret'), 'oauthClient.clientSecret 必须脱敏');
+    assert.equal(json.config.apiKey, '***');
+    assert.equal(json.config.oauthClient.clientId, 'my-client-id');
+    assert.equal(json.config.oauthClient.clientSecret, '***');
+    assert.equal(json.oauth.source, 'config');
     assert.match(json.config.proxy, /\*\*\*/);
   } finally { cleanupDir(maskedDir); }
 });
@@ -1327,5 +1347,1277 @@ t('Antigravity 请求超时只尝试一次', async () => {
 });
 
 for (const pending of asyncTests) await pending;
+
+// —— 新增 v1.1.0 回归测试：并行工具回传、Claude 预算映射、混合目录、多账号隔离、分层冷却、BYO OAuth 与分层体检 ——
+
+const extraTests = [];
+function t2(name, fn) {
+  extraTests.push(Promise.resolve().then(fn).then(
+    () => { passed += 1; console.log(`✓ ${name}`); },
+    (e) => { failed += 1; console.log(`✗ ${name}\n  ${e.stack || e.message}`); },
+  ));
+}
+
+t2('并行工具调用回传保留 functionResponse.id 且绝不产生 role=function', () => {
+  const { request } = gemini.normalizeGeminiRequest({
+    contents: [
+      { role: 'user', parts: [{ text: '查两个文件' }] },
+      {
+        role: 'model',
+        parts: [
+          { functionCall: { id: 'call_a', name: 'Read', args: { p: 'a' } }, thoughtSignature: 'A'.repeat(32) },
+          { functionCall: { id: 'call_b', name: 'Read', args: { p: 'b' } } },
+        ],
+      },
+      {
+        role: 'user',
+        parts: [
+          { functionResponse: { id: 'call_a', name: 'Read', response: { result: 'A' } } },
+          { functionResponse: { id: 'call_b', name: 'Read', response: { result: 'B' } } },
+        ],
+      },
+    ],
+  }, 'gemini-4-neon');
+  assert.equal(request.contents.length, 3);
+  assert.equal(request.contents.some((c) => c.role === 'function'), false);
+  assert.equal(request.contents[2].role, 'user');
+  assert.deepEqual(
+    request.contents[2].parts.map((p) => p.functionResponse.id),
+    ['call_a', 'call_b'],
+  );
+});
+
+t2('Claude 在 google-generative-ai 路径下思考档位映射为 thinkingBudget 且写入 provider_config', () => {
+  const lowReq = gemini.normalizeGeminiRequest({
+    contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    generationConfig: { maxOutputTokens: 16384, thinkingConfig: { thinkingLevel: 'low' } },
+  }, 'claude-opus-5-5');
+  assert.equal(lowReq.request.generationConfig.thinkingConfig.thinkingLevel, undefined);
+  assert.equal(lowReq.request.generationConfig.thinkingConfig.thinkingBudget, 2048);
+  assert.equal(lowReq.request.generationConfig.thinkingConfig.includeThoughts, true);
+
+  const clampedReq = gemini.normalizeGeminiRequest({
+    contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    generationConfig: { maxOutputTokens: 4096, thinkingConfig: { thinkingLevel: 'high' } },
+  }, 'claude-sonnet-5-5');
+  assert.equal(clampedReq.request.generationConfig.thinkingConfig.thinkingBudget, 4095);
+
+  const tinyReq = gemini.normalizeGeminiRequest({
+    contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    generationConfig: { maxOutputTokens: 512, thinkingConfig: { thinkingLevel: 'high' } },
+  }, 'claude-opus-5-5');
+  assert.equal(tinyReq.request.generationConfig.thinkingConfig, undefined);
+
+  const { result, dir } = inFakeHome(baseSyncSetup, `
+const config = { port: 18080, apiKey: 'k', providerId: 'zcode-antigravity-plugin', providerName: 'Google Antigravity', enabledModels: ['claude-opus-5-5', 'gemini-helium'] };
+const models = catalog.CLIENT_MODELS.filter((m) => config.enabledModels.includes(m.id));
+providerSync.syncZCodeProvider({ config, models });
+const modern = JSON.parse(fs.readFileSync(paths.zcodeProviderConfigPath(), 'utf8'));
+const claudeRule = modern.config.modelConfigRules.providerModelRules.find((x) => x.modelId === 'claude-opus-5-5');
+const heliumRule = modern.config.modelConfigRules.providerModelRules.find((x) => x.modelId === 'gemini-helium');
+return { claudeRule, heliumRule };
+`);
+  try {
+    assert.deepEqual(result.claudeRule.config.optionSpecs.reasoningLevel.values, ['low', 'medium', 'high']);
+    assert.deepEqual(result.heliumRule.config.optionSpecs.reasoningLevel.values, ['low', 'medium', 'high', 'xhigh']);
+  } finally { cleanupDir(dir); }
+});
+
+t2('混合模型目录：自动发现上游未知模型并过滤内部/禁用条目，支持同步进 ZCode', async () => {
+  const client = await import('../lib/antigravity-client.mjs');
+  const built = client.buildCatalogFromAvailable({
+    endpoint: 'https://daily-cloudcode-pa.googleapis.com',
+    models: {
+      'gemini-helium-xhigh': { displayName: 'Gemini Helium (XHigh)', quotaInfo: { remainingFraction: 0.9 } },
+      'gemini-5-lithium-xhigh': { displayName: 'Gemini 5 Lithium', supportsThinking: true, supportsImages: true, quotaInfo: { remainingFraction: 0.8 } },
+      'chat_internal_1': { displayName: 'Internal Chat' },
+      'tab_autocomplete': { displayName: 'Tab' },
+      'secret-internal': { displayName: 'Secret', isInternal: true },
+      'deprecated-disabled': { displayName: 'Disabled', disabled: true },
+    },
+  });
+  const helium = built.models.find((m) => m.id === 'gemini-helium');
+  assert.equal(helium.available, true);
+  assert.equal(helium.source, 'builtin');
+  assert.equal(helium.remainingFraction, 0.9);
+  assert.equal(built.discoveredModels.length, 1);
+  assert.equal(built.discoveredModels[0].id, 'gemini-5-lithium-xhigh');
+  assert.equal(built.discoveredModels[0].source, 'discovered');
+  assert.deepEqual(built.discoveredModels[0].reasoningEfforts, ['low', 'medium', 'high', 'xhigh']);
+  assert.ok(catalog.getModel('gemini-5-lithium-xhigh', built.discoveredModels));
+  assert.equal(catalog.getModel('nope', built.discoveredModels), undefined);
+
+  const { result, dir } = inFakeHome(baseSyncSetup, `
+const config = { port: 18080, apiKey: 'k', providerId: 'zcode-antigravity-plugin', providerName: 'Google Antigravity', enabledModels: ['gemini-5-lithium-xhigh'] };
+const dyn = catalog.buildDiscoveredModel('gemini-5-lithium-xhigh', { displayName: 'Gemini 5 Lithium', supportsThinking: true, supportsImages: true });
+providerSync.syncZCodeProvider({ config, models: [dyn] });
+const modern = JSON.parse(fs.readFileSync(paths.zcodeProviderConfigPath(), 'utf8'));
+return {
+  rule: modern.config.providerConfigRules.providerRules.find((x) => x.providerId === 'zcode-antigravity-plugin'),
+  modelRule: modern.config.modelConfigRules.providerModelRules.find((x) => x.modelId === 'gemini-5-lithium-xhigh'),
+};
+`);
+  try {
+    assert.deepEqual(result.rule.config.personalModelIds, ['gemini-5-lithium-xhigh']);
+    assert.equal(result.modelRule.config.properties.contextWindow, 1048576);
+    assert.deepEqual(result.modelRule.config.optionSpecs.reasoningLevel.values, ['low', 'medium', 'high', 'xhigh']);
+  } finally { cleanupDir(dir); }
+});
+
+t2('多账号档案：旧单账号自动迁移、邮箱匹配防误覆盖、独立 enabledModels、切换与重命名删除', () => {
+  const setup = (dir) => {
+    fs.writeFileSync(path.join(dir, '.zcode', 'antigravity.json'), JSON.stringify({
+      port: 18080,
+      apiKey: 'local-key',
+      enabledModels: ['gemini-4-neon', 'claude-opus-5-5'],
+    }));
+    fs.writeFileSync(path.join(dir, '.zcode', 'antigravity-oauth.json'), JSON.stringify({
+      refresh: 'ref-a',
+      access: 'acc-a',
+      expires: Date.now() + 3600000,
+      projectId: 'proj-a',
+      email: 'alice@gmail.com',
+    }));
+    fs.writeFileSync(path.join(dir, '.zcode', 'antigravity-cache.json'), JSON.stringify({
+      catalogModels: [{ id: 'gemini-4-neon', available: true }],
+      fetchedAt: 123,
+    }));
+  };
+  const { result, dir } = inFakeHome(setup, `
+const accounts = await import(${JSON.stringify(LIB_URL('accounts.mjs'))});
+const first = accounts.getActiveAccount();
+const migratedCache = accounts.readAccountCache(first.alias);
+// 同邮箱再登录：更新现有档案，不新建重复档案
+const updatedSame = accounts.upsertAccountLogin({
+  refresh: 'ref-a-2', access: 'acc-a-2', expires: Date.now() + 3600000, projectId: 'proj-a', email: 'alice@gmail.com',
+});
+// 不同邮箱登录：自动新建第二个档案并激活，不覆盖 alice
+const addedBob = accounts.upsertAccountLogin({
+  refresh: 'ref-b', access: 'acc-b', expires: Date.now() + 3600000, projectId: 'proj-b', email: 'bob@gmail.com',
+});
+accounts.updateAccountEnabledModels('bob', ['gemini-helium']);
+const afterBob = accounts.listAccounts();
+const switched = accounts.switchActiveAccount('alice');
+const renamed = accounts.renameAccount('bob', 'work');
+const removed = accounts.removeAccount('work');
+return {
+  firstAlias: first.alias,
+  firstModels: first.enabledModels,
+  migratedCacheCount: migratedCache?.catalogModels?.length,
+  updatedSameAction: updatedSame.action,
+  updatedSameAlias: updatedSame.alias,
+  addedBobAction: addedBob.action,
+  addedBobAlias: addedBob.alias,
+  bobModels: afterBob.find((a) => a.alias === 'bob').enabledModels,
+  aliceModels: afterBob.find((a) => a.alias === 'alice').enabledModels,
+  switchedActive: switched.active,
+  renamedTo: renamed.to,
+  removedAlias: removed.alias,
+  remaining: removed.remaining,
+  backups: fs.readdirSync(paths.backupDir()),
+};
+`);
+  try {
+    assert.equal(result.firstAlias, 'alice');
+    assert.deepEqual(result.firstModels, ['gemini-4-neon', 'claude-opus-5-5']);
+    assert.equal(result.migratedCacheCount, 1);
+    assert.equal(result.updatedSameAction, 'updated');
+    assert.equal(result.updatedSameAlias, 'alice');
+    assert.equal(result.addedBobAction, 'created');
+    assert.equal(result.addedBobAlias, 'bob');
+    assert.deepEqual(result.bobModels, ['gemini-helium']);
+    assert.deepEqual(result.aliceModels, ['gemini-4-neon', 'claude-opus-5-5']);
+    assert.equal(result.switchedActive, 'alice');
+    assert.equal(result.renamedTo, 'work');
+    assert.equal(result.removedAlias, 'work');
+    assert.deepEqual(result.remaining, ['alice']);
+    assert.ok(result.backups.some((b) => b.includes('before-accounts-migration')));
+  } finally { cleanupDir(dir); }
+});
+
+t2('分层冷却熔断：429 按账号×模型隔离、403 账号停用按账号熔断、落盘与清除', () => {
+  const { result, dir } = inFakeHome(undefined, `
+const cd = await import(${JSON.stringify(LIB_URL('cooldown.mjs'))});
+const parsed1 = cd.parseRetryAfterMs({}, 'Individual quota reached. Resets in 2h 15m.');
+const parsed2 = cd.parseRetryAfterMs({ 'retry-after': '90' }, '');
+const parsed3 = cd.parseRetryAfterMs({}, '{"retryDelay":"45s"}');
+const cls429 = cd.classifyErrorForCooldown(429, 'Individual quota reached. Resets in 5m.');
+const cls403Acc = cd.classifyErrorForCooldown(403, 'Your account has been suspended for violation of terms of service');
+const cls403Model = cd.classifyErrorForCooldown(403, 'Model not eligible for current tier');
+
+cd.recordCooldown('alice', { scope: 'model', modelId: 'claude-opus-5-5', status: 429, category: 'quota_exhausted', retryAfterMs: 120000 });
+const hitClaude = cd.checkCooldown('alice', 'claude-opus-5-5');
+const missHelium = cd.checkCooldown('alice', 'gemini-helium');
+const missBob = cd.checkCooldown('bob', 'claude-opus-5-5');
+
+cd.recordCooldown('bob', { scope: 'account', status: 403, category: 'account_restricted', retryAfterMs: 180000 });
+const hitBobAny = cd.checkCooldown('bob', 'gemini-helium');
+
+const clearedOne = cd.clearCooldown({ accountAlias: 'alice', modelId: 'claude-opus-5-5' });
+const afterClearAlice = cd.checkCooldown('alice', 'claude-opus-5-5');
+const bobStillLocked = cd.checkCooldown('bob', 'gemini-helium');
+return { parsed1, parsed2, parsed3, cls429, cls403Acc, cls403Model, hitClaude, missHelium, missBob, hitBobAny, clearedOne, afterClearAlice, bobStillLocked };
+`);
+  try {
+    assert.equal(result.parsed1, (2 * 60 + 15) * 60 * 1000);
+    assert.equal(result.parsed2, 90 * 1000);
+    assert.equal(result.parsed3, 45 * 1000);
+    assert.equal(result.cls429.scope, 'model');
+    assert.equal(result.cls403Acc.scope, 'account');
+    assert.equal(result.cls403Model.scope, 'model');
+    assert.equal(result.hitClaude.active, true);
+    assert.equal(result.missHelium.active, false);
+    assert.equal(result.missBob.active, false);
+    assert.equal(result.hitBobAny.active, true);
+    assert.equal(result.hitBobAny.scope, 'account');
+    assert.equal(result.clearedOne.cleared, 1);
+    assert.equal(result.afterClearAlice.active, false);
+    assert.equal(result.bobStillLocked.active, true);
+  } finally { cleanupDir(dir); }
+});
+
+t2('自备 OAuth 与客户端标识优先级：同层原子解析（不跨层拼接）、环境变量 > 配置文件 > 内置默认', () => {
+  const { result, dir } = inFakeHome((home) => {
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity.json'), JSON.stringify({
+      port: 18080,
+      apiKey: 'k',
+      oauthClient: { clientId: 'cfg-id', clientSecret: 'cfg-secret' },
+      clientIdentity: { cliVersion: '2.0.0', buildCl: '999999999' },
+    }));
+  }, `
+const auth = await import(${JSON.stringify(LIB_URL('auth.mjs'))});
+delete process.env.ANTIGRAVITY_OAUTH_CLIENT_ID;
+delete process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET;
+delete process.env.ANTIGRAVITY_USER_AGENT;
+delete process.env.ANTIGRAVITY_CLI_VERSION;
+const fromCfg = { oauth: auth.oauthClient(), ua: auth.antigravityUserAgent() };
+process.env.ANTIGRAVITY_OAUTH_CLIENT_ID = 'env-id';
+process.env.ANTIGRAVITY_USER_AGENT = 'custom-ua/1.0';
+const fromEnvIdOnly = { oauth: auth.oauthClient(), ua: auth.antigravityUserAgent() };
+process.env.ANTIGRAVITY_OAUTH_CLIENT_SECRET = 'env-secret';
+const fromEnvPair = auth.oauthClient();
+delete process.env.ANTIGRAVITY_OAUTH_CLIENT_ID;
+let secretOnlyErr = '';
+try { auth.oauthClient(); } catch (e) { secretOnlyErr = e.message; }
+return { fromCfg, fromEnvIdOnly, fromEnvPair, secretOnlyErr };
+`);
+  try {
+    assert.equal(result.fromCfg.oauth.id, 'cfg-id');
+    assert.equal(result.fromCfg.oauth.secret, 'cfg-secret');
+    assert.equal(result.fromCfg.oauth.source, 'config');
+    assert.match(result.fromCfg.ua, /^antigravity\/cli\/2\.0\.0 .*cl=999999999/);
+    assert.equal(result.fromEnvIdOnly.oauth.id, 'env-id');
+    assert.equal(result.fromEnvIdOnly.oauth.secret, '', '仅设环境变量 clientId 时绝不拼接配置文件或默认的 clientSecret');
+    assert.equal(result.fromEnvIdOnly.oauth.source, 'env');
+    assert.equal(result.fromEnvIdOnly.ua, 'custom-ua/1.0');
+    assert.equal(result.fromEnvPair.id, 'env-id');
+    assert.equal(result.fromEnvPair.secret, 'env-secret');
+    assert.match(result.secretOnlyErr, /缺少 clientId|ANTIGRAVITY_OAUTH_CLIENT_ID/);
+  } finally { cleanupDir(dir); }
+});
+
+t2('CLI doctor --offline 输出分层体检，且在线模式下明确报代理连接失败', () => {
+  const dir = makeFakeHome((home) => {
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity.json'), JSON.stringify({
+      port: 49182,
+      apiKey: 'k',
+      proxy: 'http://127.0.0.1:1',
+      enabledModels: ['gemini-helium'],
+    }));
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity-accounts.json'), JSON.stringify({
+      schemaVersion: 1,
+      active: 'alice',
+      accounts: {
+        alice: {
+          alias: 'alice',
+          email: 'alice@gmail.com',
+          projectId: 'proj-a',
+          refresh: 'r',
+          access: 'a',
+          expires: Date.now() + 3600000,
+          enabledModels: ['gemini-helium'],
+        },
+      },
+    }));
+  });
+  const cli = path.join(HERE, '..', 'lib', 'cli.mjs');
+  try {
+    const offOut = execFileSync(process.execPath, [cli, 'doctor', '--offline'], {
+      env: fakeHomeEnv(dir),
+      encoding: 'utf8',
+      timeout: 20000,
+    });
+    assert.match(offOut, /\[PASS\] 插件配置/);
+    assert.match(offOut, /--offline 已跳过/);
+    assert.match(offOut, /体检汇总：PASS=/);
+
+    let failedOnline = false;
+    let onlineOut = '';
+    try {
+      execFileSync(process.execPath, [cli, 'doctor'], {
+        env: fakeHomeEnv(dir),
+        encoding: 'utf8',
+        timeout: 20000,
+      });
+    } catch (error) {
+      failedOnline = true;
+      onlineOut = String(error.stdout || '') + String(error.stderr || '');
+    }
+    assert.equal(failedOnline, true);
+    assert.match(onlineOut, /\[FAIL\] 网络代理.*无法连接/);
+    assert.match(onlineOut, /体检汇总：.*FAIL=[1-9]/);
+  } finally { cleanupDir(dir); }
+});
+
+t2('网关管理接口：多账号切换、冷却查询清除与混合目录动态模型启用', () => {
+  const setup = (dir) => {
+    fs.writeFileSync(path.join(dir, '.zcode', 'antigravity.json'), JSON.stringify({
+      port: 0,
+      apiKey: 'gw-secret',
+      providerId: 'zcode-antigravity-plugin',
+      providerName: 'Google Antigravity',
+      enabledModels: ['gemini-helium'],
+    }));
+    fs.writeFileSync(path.join(dir, '.zcode', 'antigravity-accounts.json'), JSON.stringify({
+      schemaVersion: 1,
+      active: 'acc1',
+      accounts: {
+        acc1: { alias: 'acc1', email: 'a@test.com', projectId: 'p1', refresh: 'r1', access: 'a1', expires: Date.now() + 3600000, enabledModels: ['gemini-helium'] },
+        acc2: { alias: 'acc2', email: 'b@test.com', projectId: 'p2', refresh: 'r2', access: 'a2', expires: Date.now() + 3600000, enabledModels: ['gemini-4-neon'] },
+      },
+    }));
+    fs.mkdirSync(path.join(dir, '.zcode', 'antigravity-caches'), { recursive: true });
+    fs.writeFileSync(path.join(dir, '.zcode', 'antigravity-caches', 'acc1.json'), JSON.stringify({
+      catalogModels: [{ id: 'gemini-5-new', name: 'Gemini 5 New', source: 'discovered', available: true, runtimeId: 'gemini-5-new' }],
+      discoveredModels: [{ id: 'gemini-5-new', name: 'Gemini 5 New', source: 'discovered', available: true, runtimeId: 'gemini-5-new' }],
+      fetchedAt: Date.now(),
+    }));
+  };
+  const { result, dir } = inFakeHome(setup, `
+const cd = await import(${JSON.stringify(LIB_URL('cooldown.mjs'))});
+cd.recordCooldown('acc1', { scope: 'model', modelId: 'gemini-helium', status: 429, retryAfterMs: 120000 });
+const gw = gatewayMod.createGateway({ config: configMod.loadPluginConfig(), reloadFromDisk: true });
+const server = http.createServer(gw.handler);
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const { port } = server.address();
+const call = (method, p, body) => new Promise((resolve, reject) => {
+  const payload = body === undefined ? undefined : JSON.stringify(body);
+  const req = http.request({
+    host: '127.0.0.1', port, path: p, method,
+    headers: { 'x-api-key': 'gw-secret', ...(payload ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {}) },
+  }, (res) => {
+    const chunks = [];
+    res.on('data', (c) => chunks.push(c));
+    res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+  });
+  req.on('error', reject);
+  if (payload) req.write(payload);
+  req.end();
+});
+const status = await call('GET', '/admin/status');
+const accounts = await call('GET', '/admin/accounts');
+const cdQueryCase = await call('GET', '/admin/cooldown?account=ACC1');
+const cdHit = await call('POST', '/v1beta/models/gemini-helium:generateContent', { contents: [{ role: 'user', parts: [{ text: 'hi' }] }] });
+const cdClear = await call('POST', '/admin/cooldown/clear', { accountAlias: 'ACC1', modelId: 'gemini-helium' });
+const enableDiscovered = await call('POST', '/admin/models', { enabledModels: ['gemini-helium', 'gemini-5-new'] });
+const v1betaDiscovered = await call('GET', '/v1beta/models');
+const switched = await call('POST', '/admin/accounts/use', { alias: 'acc2' });
+const v1betaAfterSwitch = await call('GET', '/v1beta/models');
+const renamed = await call('POST', '/admin/accounts/rename', { from: 'acc1', to: 'primary' });
+const removedPrimary = await call('POST', '/admin/accounts/remove', { alias: 'primary' });
+const loggedOutAcc2 = await call('POST', '/admin/logout', {});
+await new Promise((resolve) => server.close(resolve));
+gw.close();
+return { status, accounts, cdQueryCase, cdHit, cdClear, enableDiscovered, v1betaDiscovered, switched, v1betaAfterSwitch, renamed, removedPrimary, loggedOutAcc2 };
+`);
+  try {
+    assert.equal(result.status.body.config.apiKey, '***');
+    assert.equal(result.accounts.body.accounts.length, 2);
+    assert.equal(result.accounts.body.active, 'acc1');
+    assert.ok(result.cdQueryCase.body.cooldown.models['gemini-helium'], '冷却查询大小写不敏感');
+    assert.equal(result.cdHit.status, 429);
+    assert.match(result.cdHit.body.error.message, /冷却熔断/);
+    assert.equal(result.cdClear.body.cleared, 1);
+    assert.equal(result.enableDiscovered.status, 200);
+    assert.deepEqual(result.enableDiscovered.body.enabledModels, ['gemini-helium', 'gemini-5-new']);
+    assert.deepEqual(result.v1betaDiscovered.body.models.map((m) => m.name), ['models/gemini-helium', 'models/gemini-5-new']);
+    assert.equal(result.switched.body.active, 'acc2');
+    assert.deepEqual(result.v1betaAfterSwitch.body.models.map((m) => m.name), ['models/gemini-4-neon']);
+    assert.equal(result.renamed.body.to, 'primary');
+    assert.equal(result.removedPrimary.body.removed, true);
+    assert.equal(result.removedPrimary.body.activeChanged, false);
+    assert.equal(result.loggedOutAcc2.body.removed, true);
+    assert.equal(result.loggedOutAcc2.body.alias, 'acc2');
+  } finally { cleanupDir(dir); }
+});
+
+t2('混合模型目录：5小时额度与周额度按分组映射到 Gemini / Claude 模型，且无 summary 时按重置时长兜底', async () => {
+  const client = await import('../lib/antigravity-client.mjs');
+  const summary = client.parseQuotaSummary({
+    groups: [
+      {
+        displayName: 'Gemini Models',
+        buckets: [
+          { bucketId: 'gemini-weekly', window: 'weekly', remainingFraction: 0.88, resetTime: '2027-01-05T11:00:00Z' },
+          { bucketId: 'gemini-5h', window: '5h', remainingFraction: 0.95, resetTime: '2026-12-29T16:00:00Z' },
+        ],
+      },
+      {
+        displayName: 'Claude and GPT models',
+        buckets: [
+          { bucketId: '3p-weekly', window: 'weekly', remainingFraction: 0.72, resetTime: '2027-01-05T12:00:00Z' },
+          { bucketId: '3p-5h', window: '5h', remainingFraction: 0.99, resetTime: '2026-12-29T17:00:00Z' },
+        ],
+      },
+    ],
+  });
+  const built = client.buildCatalogFromAvailable({
+    models: {
+      'gemini-helium-xhigh': { displayName: 'Gemini Helium (XHigh)', quotaInfo: { remainingFraction: 0.94 } },
+      'claude-opus-5-5-high': { displayName: 'Claude Opus 5.5 (High)', quotaInfo: { remainingFraction: 1 } },
+      'gemini-5-new': { displayName: 'Gemini 5 New', quotaInfo: { remainingFraction: 0.94 } },
+    },
+  }, summary);
+  const helium = built.models.find((m) => m.id === 'gemini-helium');
+  const claude = built.models.find((m) => m.id === 'claude-opus-5-5');
+  const dyn = built.models.find((m) => m.id === 'gemini-5-new');
+  assert.equal(helium.fiveHourRemainingFraction, 0.95);
+  assert.equal(helium.weeklyRemainingFraction, 0.88);
+  assert.equal(claude.fiveHourRemainingFraction, 0.99);
+  assert.equal(claude.weeklyRemainingFraction, 0.72);
+  assert.equal(dyn.fiveHourRemainingFraction, 0.95);
+  assert.equal(dyn.weeklyRemainingFraction, 0.88);
+
+  // 无 quotaSummary 时：>12h 重置时间归入周额度，<=12h 归入 5 小时额度
+  const weeklyOnly = client.buildCatalogFromAvailable({
+    models: {
+      'gemini-helium-xhigh': {
+        displayName: 'Gemini Helium',
+        quotaInfo: { remainingFraction: 0.6, resetTime: new Date(Date.now() + 3 * 24 * 3600 * 1000).toISOString() },
+      },
+      'claude-opus-5-5-high': {
+        displayName: 'Claude Opus 5.5',
+        quotaInfo: { remainingFraction: 0.8, resetTime: new Date(Date.now() + 2 * 3600 * 1000).toISOString() },
+      },
+    },
+  }, null);
+  const h2 = weeklyOnly.models.find((m) => m.id === 'gemini-helium');
+  const c2 = weeklyOnly.models.find((m) => m.id === 'claude-opus-5-5');
+  assert.equal(h2.fiveHourRemainingFraction, undefined);
+  assert.equal(h2.weeklyRemainingFraction, 0.6);
+  assert.equal(c2.fiveHourRemainingFraction, 0.8);
+  assert.equal(c2.weeklyRemainingFraction, undefined);
+
+  // proto3 省略 0.0 且带 resetTime 视为 0%；无 resetTime 且无 summary 时不误标为 5小时额度；单分组兜底生效
+  const edge = client.buildCatalogFromAvailable({
+    models: {
+      'gemini-helium-xhigh': {
+        displayName: 'Gemini Helium (XHigh)',
+        quotaInfo: { resetTime: new Date(Date.now() + 2 * 3600 * 1000).toISOString() },
+      },
+      'gemini-4-neon-xhigh': {
+        displayName: 'Gemini 4 Neon (XHigh)',
+        quotaInfo: { remainingFraction: 0.77 },
+      },
+    },
+  }, null);
+  const edgeHelium = edge.models.find((m) => m.id === 'gemini-helium');
+  const edgeNeon = edge.models.find((m) => m.id === 'gemini-4-neon');
+  assert.equal(edgeHelium.fiveHourRemainingFraction, 0);
+  assert.equal(edgeNeon.remainingFraction, 0.77);
+  assert.equal(edgeNeon.fiveHourRemainingFraction, undefined);
+  assert.equal(edgeNeon.weeklyRemainingFraction, undefined);
+
+  const singleGroupSummary = client.parseQuotaSummary({
+    groups: [{
+      displayName: 'All Models',
+      buckets: [
+        { bucketId: 'all-5_hour', window: '5_hour', remainingFraction: 0.5 },
+        { bucketId: 'all-7d', window: '7d', remainingFraction: 0.4 },
+      ],
+    }],
+  });
+  const singleGroupCatalog = client.buildCatalogFromAvailable({
+    models: { 'claude-opus-5-5-high': { displayName: 'Claude Opus 5.5 (High)' } },
+  }, singleGroupSummary);
+  const sgClaude = singleGroupCatalog.models.find((m) => m.id === 'claude-opus-5-5');
+  assert.equal(sgClaude.fiveHourRemainingFraction, 0.5);
+  assert.equal(sgClaude.weeklyRemainingFraction, 0.4);
+});
+
+t2('Pass 1 审查回归：worker/orchestrator 隔离、连续 function 角色、部分工具中断与 Claude 思考约束', () => {
+  // 1. gemini-flash-worker-agy（displayName 含 Gemini Helium (Orchestrator)）不得劫持 gemini-helium
+  const workerModels = {
+    'gemini-flash-worker-agy': { displayName: 'Gemini Helium (Orchestrator)' },
+    'gemini-helium-internal': { displayName: 'Gemini Helium', isInternal: true },
+    'chat_helium': { displayName: 'Gemini Helium' },
+    '': { displayName: 'Blank' },
+  };
+  assert.equal(catalog.availableModelMatches(workerModels, catalog.getModel('gemini-helium')).length, 0);
+  assert.equal(catalog.discoverUnknownModels({ '   ': { displayName: 'Blank' } }).length, 0);
+
+  // 2. 连续两条 role: 'function' 轮次绝不能交替翻成 role: 'model'
+  const parallelFn = gemini.normalizeGeminiRequest({
+    contents: [
+      { role: 'user', parts: [{ text: 'call two' }] },
+      {
+        role: 'model',
+        parts: [
+          { functionCall: { name: 'a', args: {} } },
+          { functionCall: { name: 'b', args: {} } },
+        ],
+      },
+      { role: 'function', parts: [{ functionResponse: { name: 'a', response: { ok: 1 } } }] },
+      { role: 'function', parts: [{ functionResponse: { name: 'b', response: { ok: 2 } } }] },
+    ],
+  }, 'gemini-helium');
+  assert.equal(parallelFn.request.contents.length, 3);
+  assert.equal(parallelFn.request.contents[2].role, 'user');
+  assert.equal(parallelFn.request.contents[2].parts.length, 2);
+
+  // 3. 中断的部分工具调用（2 个 call 只回 1 个 response 后直接下一轮 model）不串行错配后续响应
+  const aborted = gemini.normalizeGeminiRequest({
+    contents: [
+      { role: 'user', parts: [{ text: 'start' }] },
+      { role: 'model', parts: [{ functionCall: { name: 'call1', args: {} } }, { functionCall: { name: 'call2', args: {} } }] },
+      { role: 'function', parts: [{ functionResponse: { name: '', response: { ok: 1 } } }] },
+      { role: 'model', parts: [{ functionCall: { name: 'call3', args: {} } }] },
+      { role: 'function', parts: [{ functionResponse: { name: '', response: { ok: 3 } } }] },
+    ],
+  }, 'gemini-helium');
+  assert.equal(aborted.request.contents.length, 5);
+  assert.equal(aborted.request.contents[2].parts[0].functionResponse.name, 'call1');
+  assert.equal(aborted.request.contents[4].parts[0].functionResponse.name, 'call3');
+
+  // 4. Claude 强制工具调用（mode: 'ANY'）降级为 VALIDATED 并收窄函数声明、保留思考；未传 maxOutputTokens 时自动补足安全上限；拒绝 skip 哨兵签名
+  const claudeForced = gemini.normalizeGeminiRequest({
+    contents: [
+      { role: 'user', parts: [{ text: 'go' }] },
+      { role: 'model', parts: [{ thought: true, text: 'secret', thoughtSignature: 'skip_thought_signature_validator' }] },
+      { role: 'user', parts: [{ text: 'continue' }] },
+    ],
+    tools: [{ functionDeclarations: [{ name: 'echo', parameters: { type: 'object' } }, { name: 'other', parameters: { type: 'object' } }] }],
+    toolConfig: { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['echo'] } },
+    generationConfig: { thinkingConfig: { thinkingLevel: 'high' } },
+  }, 'claude-opus-5-5');
+  assert.equal(claudeForced.request.toolConfig.functionCallingConfig.mode, 'VALIDATED');
+  assert.equal(claudeForced.request.toolConfig.functionCallingConfig.allowedFunctionNames, undefined);
+  assert.deepEqual(claudeForced.request.tools[0].functionDeclarations.map((d) => d.name), ['echo']);
+  assert.equal(claudeForced.request.generationConfig.thinkingConfig.thinkingBudget, 24576);
+  assert.equal(claudeForced.request.contents.length, 1, '空 model 轮次被移除后相邻 user 轮次合并');
+  assert.equal(claudeForced.request.contents[0].parts.length, 2);
+
+  const claudeNoMax = gemini.normalizeGeminiRequest({
+    contents: [{ role: 'user', parts: [{ text: 'think' }] }],
+    generationConfig: { thinkingConfig: { thinkingLevel: 'high' } },
+  }, 'claude-opus-5-5');
+  assert.equal(claudeNoMax.request.generationConfig.thinkingConfig.thinkingBudget, 24576);
+  assert.ok(claudeNoMax.request.generationConfig.maxOutputTokens > 24576);
+
+  const claudeBare = gemini.normalizeGeminiRequest({
+    contents: [
+      { role: 'user', parts: [{ text: 'bare' }, { text: '' }] },
+      { role: 'model', parts: [{ text: '' }, { functionCall: { name: 'echo_probe', args: { token: 'ping' } } }, { text: '' }] },
+      { role: 'user', parts: [{ functionResponse: { name: 'echo_probe', response: { result: 'pong' } } }] },
+    ],
+    generationConfig: { thinkingConfig: { includeThoughts: true } },
+  }, 'claude-opus-5-5');
+  assert.equal(claudeBare.request.generationConfig.thinkingConfig, undefined);
+  assert.equal(claudeBare.request.contents[0].parts.length, 1, 'Claude 过滤空 text part 避免 Field required');
+  assert.equal(claudeBare.request.contents[1].parts.length, 1);
+  assert.ok(claudeBare.request.contents[1].parts[0].functionCall);
+
+  const gptOss = gemini.normalizeGeminiRequest({
+    contents: [{ role: 'user', parts: [{ text: 'hi' }] }],
+    generationConfig: { thinkingConfig: { thinkingLevel: 'high' } },
+  }, 'gpt-oss-120b');
+  assert.equal(gptOss.request.generationConfig.thinkingConfig, undefined);
+});
+
+t2('Pass 1 审查回归：冷却解析防误匹配、跨过期指数退避、clearCooldown 安全与日志脱敏', async () => {
+  const pathsMod = await import('../lib/paths.mjs');
+  const redacted = pathsMod.redactSecrets(
+    'Authorization: Bearer ya29.abcdefghijklmnop token=1//09abcdefghijklm secret=my-local-api-key http://alice:topsecret@127.0.0.1:7897',
+    ['my-local-api-key'],
+  );
+  assert.ok(!redacted.includes('ya29.abcdef'));
+  assert.ok(!redacted.includes('1//09abcdef'));
+  assert.ok(!redacted.includes('my-local-api-key'));
+  assert.ok(!redacted.includes('topsecret'));
+
+  const { result, dir } = inFakeHome(undefined, `
+const cd = await import(${JSON.stringify(LIB_URL('cooldown.mjs'))});
+const uuidFalse = cd.parseRetryAfterMs({}, 'Error on request agent-8f3c421d exceeded 1M tokens');
+const compact = cd.parseRetryAfterMs({}, 'Resets in 2h15m30s');
+const comma = cd.parseRetryAfterMs({}, 'Try again in 2 hours, 15 minutes');
+const clsContent = cd.classifyErrorForCooldown(403, 'Request blocked due to content policy violation');
+const clsNotEligible = cd.classifyErrorForCooldown(403, 'User is not eligible for model claude-opus-5-5');
+
+// 模拟上次冷却已过期但仍在 30m 退避记忆窗口内，验证二次 429 真正升级到 120s
+const first = cd.recordCooldown('alice', { scope: 'model', modelId: 'gemini-helium', status: 429 });
+const file = paths.cooldownPath();
+const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+raw.accounts.alice.models['gemini-helium'].until = Date.now() - 1000;
+fs.writeFileSync(file, JSON.stringify(raw, null, 2));
+const second = cd.recordCooldown('alice', { scope: 'model', modelId: 'gemini-helium', status: 429 });
+cd.recordCooldown('bob', { scope: 'model', modelId: 'gemini-helium', status: 429, retryAfterMs: 120000 });
+cd.recordCooldown('bob', { scope: 'model', modelId: 'gemini-4-neon', status: 429, retryAfterMs: 120000 });
+
+// 空 accountAlias 且未传 all: true 必须是安全空操作
+const noop = cd.clearCooldown({ accountAlias: '' });
+// all: true + modelId 只清该模型，不清 bob 的其他模型
+const clearModelAll = cd.clearCooldown({ all: true, modelId: 'gemini-helium' });
+const bobNeonStill = cd.checkCooldown('bob', 'gemini-4-neon');
+const bobHeliumAfter = cd.checkCooldown('bob', 'gemini-helium');
+return { uuidFalse, compact, comma, clsContent, clsNotEligible, first, second, noop, clearModelAll, bobNeonStill, bobHeliumAfter };
+`);
+  try {
+    assert.equal(result.uuidFalse, undefined, 'UUID 十六进制与 1M tokens 不得被误解析成冷却时长');
+    assert.equal(result.compact, (2 * 3600 + 15 * 60 + 30) * 1000);
+    assert.equal(result.comma, (2 * 3600 + 15 * 60) * 1000);
+    assert.equal(result.clsContent.scope, 'model');
+    assert.equal(result.clsNotEligible.scope, 'model');
+    assert.equal(result.first.remainingMs, 60000);
+    assert.equal(result.second.hits, 2);
+    assert.equal(result.second.remainingMs, 120000);
+    assert.equal(result.noop.cleared, 0);
+    assert.equal(result.clearModelAll.cleared, 2);
+    assert.equal(result.bobNeonStill.active, true);
+    assert.equal(result.bobHeliumAfter.active, false);
+  } finally { cleanupDir(dir); }
+});
+
+t2('Pass 1 审查回归：provider_config 默认思考选项/manual 碰撞防护/jsonSchema 显式 false、多账号安全与 CLI 参数', () => {
+  // 1. provider-sync: manualProviderModelRules 不碰撞、supportsJsonSchemaOutput 显式 false、defaultModelSelection 始终带 reasoningLevel
+  const setup = (dir) => {
+    const v2 = path.join(dir, '.zcode', 'v2');
+    fs.writeFileSync(path.join(v2, 'provider_config.json'), JSON.stringify({
+      schemaVersion: 1,
+      config: {
+        providerConfigRules: { providerRules: [] },
+        modelConfigRules: {
+          providerModelRules: [],
+          manualProviderModelRules: [{ providerId: 'zcode-antigravity-plugin', modelId: 'gemini-helium', config: { enabled: true } }],
+        },
+      },
+    }, null, 2));
+  };
+  const syncRes = inFakeHome(setup, `
+const config = { port: 18080, apiKey: 'k', providerId: 'zcode-antigravity-plugin', providerName: 'Google Antigravity', enabledModels: ['gemini-helium', 'claude-opus-5-5', 'gpt-oss-120b'] };
+const models = catalog.CLIENT_MODELS.filter((m) => config.enabledModels.includes(m.id));
+providerSync.syncZCodeProvider({ config, models });
+const modern = JSON.parse(fs.readFileSync(paths.zcodeProviderConfigPath(), 'utf8'));
+return {
+  smartIds: modern.config.modelConfigRules.providerModelRules.map((r) => r.modelId),
+  claudeRule: modern.config.modelConfigRules.providerModelRules.find((r) => r.modelId === 'claude-opus-5-5'),
+  gptRule: modern.config.modelConfigRules.providerModelRules.find((r) => r.modelId === 'gpt-oss-120b'),
+  selection: modern.config.defaultModelSelection,
+};
+`);
+  try {
+    assert.deepEqual(syncRes.result.smartIds, ['claude-opus-5-5', 'gpt-oss-120b'], '已在 manualProviderModelRules 中的模型不重复写入 providerModelRules');
+    assert.equal(syncRes.result.claudeRule.config.properties.supportsJsonSchemaOutput, false);
+    assert.deepEqual(syncRes.result.gptRule.config.optionSpecs.reasoningLevel, { values: ['disabled'], map: '{}' });
+    assert.deepEqual(syncRes.result.selection, {
+      providerId: 'zcode-antigravity-plugin',
+      modelId: 'gemini-helium',
+      options: { reasoningLevel: 'high' },
+    });
+  } finally { cleanupDir(syncRes.dir); }
+
+  // 2. 别名大小写不敏感唯一、拒绝 Windows 保留名、网关管理接口校验与 CLI logout --help / logout <alias>
+  const gwDir = makeFakeHome((home) => {
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity.json'), JSON.stringify({
+      port: 49188,
+      apiKey: 'gw-key',
+      enabledModels: ['gemini-helium'],
+    }));
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity-accounts.json'), JSON.stringify({
+      schemaVersion: 1,
+      active: 'Main',
+      accounts: {
+        Main: { alias: 'Main', email: 'main@test.com', projectId: 'p1', refresh: 'r1', access: 'a1', expires: Date.now() + 3600000, enabledModels: ['gemini-helium'] },
+        work: { alias: 'work', email: 'work@test.com', projectId: 'p2', refresh: 'r2', access: 'a2', expires: Date.now() + 3600000, enabledModels: ['gemini-4-neon'] },
+      },
+    }));
+  });
+  const cli = path.join(HERE, '..', 'lib', 'cli.mjs');
+  try {
+    // logout --help 必须只打印帮助，不删除任何账号
+    const helpOut = execFileSync(process.execPath, [cli, 'logout', '--help'], {
+      env: fakeHomeEnv(gwDir),
+      encoding: 'utf8',
+      timeout: 20000,
+    });
+    assert.match(helpOut, /用法：\/agy/);
+    const afterHelp = JSON.parse(fs.readFileSync(path.join(gwDir, '.zcode', 'antigravity-accounts.json'), 'utf8'));
+    assert.equal(Object.keys(afterHelp.accounts).length, 2);
+
+    // logout work（位置参数）应只删 work，不动激活账号 Main，也不误报“已切换”
+    const logoutWork = execFileSync(process.execPath, [cli, 'logout', 'work'], {
+      env: fakeHomeEnv(gwDir),
+      encoding: 'utf8',
+      timeout: 20000,
+    });
+    assert.match(logoutWork, /已退出 Antigravity 账号档案：work/);
+    assert.match(logoutWork, /当前激活账号仍为：Main/);
+    assert.doesNotMatch(logoutWork, /当前激活账号已切换为/);
+    const afterLogoutWork = JSON.parse(fs.readFileSync(path.join(gwDir, '.zcode', 'antigravity-accounts.json'), 'utf8'));
+    assert.deepEqual(Object.keys(afterLogoutWork.accounts), ['Main']);
+    assert.equal(afterLogoutWork.active, 'Main');
+  } finally { cleanupDir(gwDir); }
+
+  const apiCheck = inFakeHome((home) => {
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity.json'), JSON.stringify({
+      port: 0,
+      apiKey: 'gw-key',
+      enabledModels: ['gemini-helium'],
+    }));
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity-accounts.json'), JSON.stringify({
+      schemaVersion: 1,
+      active: 'Main',
+      accounts: {
+        Main: { alias: 'Main', email: 'main@test.com', projectId: 'p1', refresh: 'r1', access: 'a1', expires: Date.now() + 3600000, enabledModels: ['gemini-helium'] },
+      },
+    }));
+  }, `
+const accounts = await import(${JSON.stringify(LIB_URL('accounts.mjs'))});
+let winErr = '';
+try { accounts.validateAlias('CON'); } catch (e) { winErr = e.message; }
+let caseErr = '';
+try { accounts.upsertAccountLogin({ refresh: 'r2', access: 'a2', email: 'other@test.com' }, { requestedAlias: 'main' }); } catch (e) { caseErr = e.message; }
+
+const gw = gatewayMod.createGateway({ config: configMod.loadPluginConfig(), reloadFromDisk: true });
+const server = http.createServer(gw.handler);
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const { port } = server.address();
+const call = (method, p, body) => new Promise((resolve, reject) => {
+  const payload = body === undefined ? undefined : JSON.stringify(body);
+  const req = http.request({
+    host: '127.0.0.1', port, path: p, method,
+    headers: { 'x-api-key': 'gw-key', ...(payload ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) } : {}) },
+  }, (res) => {
+    const chunks = [];
+    res.on('data', (c) => chunks.push(c));
+    res.on('end', () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+  });
+  req.on('error', reject);
+  if (payload) req.write(payload);
+  req.end();
+});
+const badLogin = await call('POST', '/admin/login/start', { accountAlias: '../evil' });
+const emptyRemove = await call('POST', '/admin/accounts/remove', {});
+const stillThere = accounts.listAccounts().map((a) => a.alias);
+await new Promise((resolve) => server.close(resolve));
+gw.close();
+return { winErr, caseErr, badLogin, emptyRemove, stillThere };
+`);
+  try {
+    assert.match(apiCheck.result.winErr, /Windows/);
+    assert.match(apiCheck.result.caseErr, /已被另一个邮箱/);
+    assert.equal(apiCheck.result.badLogin.status, 400);
+    assert.equal(apiCheck.result.emptyRemove.status, 400);
+    assert.deepEqual(apiCheck.result.stillThere, ['Main']);
+  } finally { cleanupDir(apiCheck.dir); }
+});
+
+t2('Pass 2 审查回归：时长短语防 traceId 误锁、worker 不漏入动态发现、UA 优先级与 TimeoutError 504', async () => {
+  // 1. discoverUnknownModels 过滤 worker/orchestrator，且对小数上下文取整
+  const leaked = catalog.discoverUnknownModels({
+    'gemini-flash-worker-agy': { displayName: 'Gemini Helium (Orchestrator)' },
+    'gemini-5-real': { displayName: 'Gemini 5 Real', contextWindow: 524288.7, maxTokens: 32768.9 },
+  });
+  assert.deepEqual(leaked.map((m) => m.id), ['gemini-5-real']);
+  assert.equal(leaked[0].contextWindow, 524288);
+  assert.equal(leaked[0].maxTokens, 32768);
+
+  // 2. TimeoutError (AbortSignal.timeout) 分类为 504 timeout
+  const client = await import('../lib/antigravity-client.mjs');
+  const timeoutErr = Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError', code: 23 });
+  const classifiedTimeout = client.classifyNetworkError(timeoutErr, 'https://daily-cloudcode-pa.googleapis.com/test');
+  assert.equal(classifiedTimeout.status, 504);
+  assert.equal(classifiedTimeout.category, 'timeout');
+
+  // 3. parseRetryAfterMs 防 traceId/错误码误锁 + 冷却大小写不敏感 + renameCooldownAccount(x, x) 自保护
+  const cdRes = inFakeHome(undefined, `
+const cd = await import(${JSON.stringify(LIB_URL('cooldown.mjs'))});
+const traceTrap = cd.parseRetryAfterMs({}, 'Quota exceeded, please retry in a moment (traceId: agent-8f3c421d)');
+const codeTrap = cd.parseRetryAfterMs({}, 'Please try again in a few moments (code E500s)');
+const validWithTrailingId = cd.parseRetryAfterMs({}, 'Resets in 30 seconds (req abc10d)');
+cd.recordCooldown('Main', { scope: 'model', modelId: 'gemini-helium', status: 429, retryAfterMs: 120000 });
+const caseCheck = cd.checkCooldown('main', 'gemini-helium');
+cd.renameCooldownAccount('Main', 'Main');
+const afterSelfRename = cd.checkCooldown('Main', 'gemini-helium');
+return { traceTrap, codeTrap, validWithTrailingId, caseCheck, afterSelfRename };
+`);
+  try {
+    assert.equal(cdRes.result.traceTrap, undefined);
+    assert.equal(cdRes.result.codeTrap, undefined);
+    assert.equal(cdRes.result.validWithTrailingId, 30000);
+    assert.equal(cdRes.result.caseCheck.active, true);
+    assert.equal(cdRes.result.afterSelfRename.active, true);
+  } finally { cleanupDir(cdRes.dir); }
+
+  // 4. antigravityUserAgent 严格遵循 env > config > default
+  const uaRes = inFakeHome((home) => {
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity.json'), JSON.stringify({
+      port: 18080,
+      apiKey: 'k',
+      clientIdentity: { userAgent: 'config-ua/1.0' },
+    }));
+  }, `
+const auth = await import(${JSON.stringify(LIB_URL('auth.mjs'))});
+delete process.env.ANTIGRAVITY_USER_AGENT;
+delete process.env.ANTIGRAVITY_CLI_VERSION;
+delete process.env.ANTIGRAVITY_CLI_BUILD_CL;
+const fromCfg = auth.antigravityUserAgent();
+process.env.ANTIGRAVITY_CLI_VERSION = '9.9.9';
+const fromEnvVer = auth.antigravityUserAgent();
+return { fromCfg, fromEnvVer };
+`);
+  try {
+    assert.equal(uaRes.result.fromCfg, 'config-ua/1.0');
+    assert.match(uaRes.result.fromEnvVer, /^antigravity\/cli\/9\.9\.9 /);
+  } finally { cleanupDir(uaRes.dir); }
+});
+
+t2('Pass 2 审查回归：CLI 损坏配置体检不崩溃、unsync 不落盘、参数边界、OAuth 拒 HEAD、IPv6 代理与钩子无账号放行', async () => {
+  const cli = path.join(HERE, '..', 'lib', 'cli.mjs');
+  const hook = path.join(HERE, '..', 'hooks', 'ensure-gateway.mjs');
+
+  // 1. doctor --offline 在 antigravity.json 和 antigravity-accounts.json 损坏时都不崩溃并输出体检汇总
+  const brokenDir = makeFakeHome((home) => {
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity.json'), '{broken');
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity-accounts.json'), '{broken');
+  });
+  try {
+    let out = '';
+    let exitedNonZero = false;
+    try {
+      execFileSync(process.execPath, [cli, 'doctor', '--offline'], { env: fakeHomeEnv(brokenDir), encoding: 'utf8', timeout: 20000 });
+    } catch (error) {
+      exitedNonZero = true;
+      out = String(error.stdout || '') + String(error.stderr || '');
+    }
+    assert.equal(exitedNonZero, true);
+    assert.match(out, /\[FAIL\] 插件配置/);
+    assert.match(out, /\[FAIL\] 账号档案/);
+    assert.match(out, /体检汇总：/);
+    // 钩子在损坏配置下静默退出 0 不阻塞会话
+    const hookOut = execFileSync(process.execPath, [hook], { env: fakeHomeEnv(brokenDir), encoding: 'utf8', timeout: 10000 });
+    assert.equal(hookOut.trim(), '');
+  } finally { cleanupDir(brokenDir); }
+
+  // 2. unsync 在干净目录不创建 antigravity.json；status 在非法 oauthClient 下不崩溃；参数边界快速拒绝
+  const cleanDir = makeFakeHome();
+  try {
+    execFileSync(process.execPath, [cli, 'unsync'], { env: fakeHomeEnv(cleanDir), encoding: 'utf8', timeout: 20000 });
+    assert.equal(fs.existsSync(path.join(cleanDir, '.zcode', 'antigravity.json')), false, 'unsync 不得创建插件配置文件');
+
+    const badEnv = { ...fakeHomeEnv(cleanDir), ANTIGRAVITY_OAUTH_CLIENT_SECRET: 'only-secret' };
+    delete badEnv.ANTIGRAVITY_OAUTH_CLIENT_ID;
+    const statusJson = JSON.parse(execFileSync(process.execPath, [cli, 'status', '--json'], { env: badEnv, encoding: 'utf8', timeout: 20000 }));
+    assert.equal(statusJson.oauth.source, 'invalid');
+    assert.ok(statusJson.oauth.error);
+
+    for (const [args, pattern] of [
+      [['login', '--wait='], /--wait 需要一个秒数/],
+      [['login', '--wait', '-5'], /--wait 必须是大于或等于 0/],
+      [['serve', '--port', '-1'], /--port 必须是 1-65535/],
+      [['models', 'bogus'], /未知操作：bogus/],
+      [['models', 'set'], /用法：\/agy-models set/],
+    ]) {
+      let msg = '';
+      try {
+        execFileSync(process.execPath, [cli, ...args], { env: fakeHomeEnv(cleanDir), encoding: 'utf8', timeout: 10000 });
+      } catch (error) {
+        msg = String(error.stderr || error.message);
+      }
+      assert.match(msg, pattern, `参数 ${args.join(' ')} 应快速报明确错误`);
+    }
+  } finally { cleanupDir(cleanDir); }
+
+  // 3. logout logout（账号别名为 logout）不会误删激活账号
+  const logoutAliasDir = makeFakeHome((home) => {
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity.json'), JSON.stringify({ port: 49189, apiKey: 'k', enabledModels: ['gemini-helium'] }));
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity-accounts.json'), JSON.stringify({
+      schemaVersion: 1,
+      active: 'main',
+      accounts: {
+        main: { alias: 'main', email: 'm@test.com', projectId: 'p1', refresh: 'r1', access: 'a1', expires: Date.now() + 3600000, enabledModels: ['gemini-helium'] },
+        logout: { alias: 'logout', email: 'l@test.com', projectId: 'p2', refresh: 'r2', access: 'a2', expires: Date.now() + 3600000, enabledModels: ['gemini-helium'] },
+      },
+    }));
+  });
+  try {
+    const out = execFileSync(process.execPath, [cli, 'logout', 'logout'], { env: fakeHomeEnv(logoutAliasDir), encoding: 'utf8', timeout: 20000 });
+    assert.match(out, /已退出 Antigravity 账号档案：logout/);
+    const after = JSON.parse(fs.readFileSync(path.join(logoutAliasDir, '.zcode', 'antigravity-accounts.json'), 'utf8'));
+    assert.deepEqual(Object.keys(after.accounts), ['main']);
+  } finally { cleanupDir(logoutAliasDir); }
+
+  // 4. OAuth 回调拒绝 HEAD 请求（405）
+  const oauthCheck = inFakeHome((home) => {
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity.json'), JSON.stringify({ port: 0, apiKey: 'k' }));
+  }, `
+const gw = gatewayMod.createGateway({ config: configMod.loadPluginConfig(), reloadFromDisk: true });
+const server = http.createServer(gw.handler);
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const { port } = server.address();
+const started = await new Promise((resolve, reject) => {
+  const payload = JSON.stringify({});
+  const req = http.request({
+    host: '127.0.0.1', port, path: '/admin/login/start', method: 'POST',
+    headers: { 'x-api-key': 'k', 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) },
+  }, (res) => {
+    const chunks = [];
+    res.on('data', (c) => chunks.push(c));
+    res.on('end', () => resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))));
+  });
+  req.on('error', reject);
+  req.end(payload);
+});
+const cbUrl = new URL(started.redirectUri);
+const headStatus = await new Promise((resolve, reject) => {
+  const req = http.request({ host: cbUrl.hostname, port: Number(cbUrl.port), path: cbUrl.pathname + '?code=fake&state=fake', method: 'HEAD' }, (res) => {
+    res.resume();
+    res.on('end', () => resolve(res.statusCode));
+  });
+  req.on('error', reject);
+  req.end();
+});
+const flowStatus = gw.getLoginFlow()?.status;
+gw.close();
+await new Promise((resolve) => server.close(resolve));
+return { headStatus, flowStatus };
+`);
+  try {
+    assert.equal(oauthCheck.result.headStatus, 405);
+    assert.equal(oauthCheck.result.flowStatus, 'pending');
+  } finally { cleanupDir(oauthCheck.dir); }
+
+  // 5. IPv6 代理连通探测（剥离 [ ] 后正常连接 ::1）
+  const net = await import('node:net');
+  const daemon = await import('../lib/daemon.mjs');
+  let ipv6Server = null;
+  try {
+    ipv6Server = net.createServer();
+    await new Promise((resolve, reject) => {
+      ipv6Server.once('error', reject);
+      ipv6Server.listen(0, '::1', resolve);
+    });
+    const { port } = ipv6Server.address();
+    const probe = await daemon.probeProxyConnectivity(`http://[::1]:${port}`, 1500);
+    assert.equal(probe.ok, true);
+    assert.equal(probe.host, '::1');
+  } catch (error) {
+    // 少数容器环境可能禁用 IPv6 回环
+    if (!['EADDRNOTAVAIL', 'EAFNOSUPPORT', 'EACCES'].includes(error?.code)) throw error;
+  } finally {
+    if (ipv6Server) await new Promise((resolve) => ipv6Server.close(resolve));
+  }
+});
+
+t2('Pass 3 审查回归：OAuth 回调完整刷回 HTML、Object.prototype 键防护与小数时长解析', () => {
+  // 1. OAuth GET 回调（error 分支）必须完整返回 HTML 页面而非被 closeAllConnections 中断连接
+  const cbCheck = inFakeHome((home) => {
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity.json'), JSON.stringify({ port: 0, apiKey: 'k' }));
+  }, `
+const gw = gatewayMod.createGateway({ config: configMod.loadPluginConfig(), reloadFromDisk: true });
+const server = http.createServer(gw.handler);
+await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+const { port } = server.address();
+const started = await new Promise((resolve, reject) => {
+  const payload = JSON.stringify({});
+  const req = http.request({
+    host: '127.0.0.1', port, path: '/admin/login/start', method: 'POST',
+    headers: { 'x-api-key': 'k', 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) },
+  }, (res) => {
+    const chunks = [];
+    res.on('data', (c) => chunks.push(c));
+    res.on('end', () => resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))));
+  });
+  req.on('error', reject);
+  req.end(payload);
+});
+const authUrl = new URL(started.authUrl);
+const state = authUrl.searchParams.get('state');
+const cbUrl = new URL(started.redirectUri);
+const cbResp = await new Promise((resolve, reject) => {
+  const req = http.request({
+    host: cbUrl.hostname,
+    port: Number(cbUrl.port),
+    path: cbUrl.pathname + '?error=access_denied&state=' + encodeURIComponent(state),
+    method: 'GET',
+  }, (res) => {
+    const chunks = [];
+    res.on('data', (c) => chunks.push(c));
+    res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }));
+  });
+  req.on('error', reject);
+  req.end();
+});
+const finalStatus = gw.getLoginFlow()?.status;
+gw.close();
+await new Promise((resolve) => server.close(resolve));
+return { cbResp, finalStatus };
+`);
+  try {
+    assert.equal(cbCheck.result.cbResp.status, 400);
+    assert.match(cbCheck.result.cbResp.body, /access_denied/);
+    assert.match(cbCheck.result.cbResp.body, /<\/html>/);
+    assert.equal(cbCheck.result.finalStatus, 'failed');
+  } finally { cleanupDir(cbCheck.dir); }
+
+  // 2. Object.prototype 键（constructor / toString / hasOwnProperty）不得误命中账号或冷却桶，且小数时长解析正确
+  const protoCheck = inFakeHome((home) => {
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity-accounts.json'), JSON.stringify({
+      schemaVersion: 1,
+      active: 'alice',
+      accounts: {
+        alice: { alias: 'alice', email: 'a@test.com', projectId: 'p1', refresh: 'r1', access: 'a1', expires: Date.now() + 3600000, enabledModels: ['gemini-helium'] },
+      },
+    }));
+  }, `
+const accounts = await import(${JSON.stringify(LIB_URL('accounts.mjs'))});
+const cd = await import(${JSON.stringify(LIB_URL('cooldown.mjs'))});
+let switchErr = '';
+try { accounts.switchActiveAccount('constructor'); } catch (e) { switchErr = e.message; }
+const getCtor = accounts.getAccount('constructor');
+const rmToStr = accounts.removeAccount('toString');
+const activeAfter = accounts.getActiveAccount();
+cd.recordCooldown('alice', { scope: 'model', modelId: 'gemini-helium', status: 429, retryAfterMs: 60000 });
+const hasProtoModel = cd.hasRecordedModelCooldown('alice', 'toString');
+const checkProtoAcc = cd.checkCooldown('constructor', 'gemini-helium');
+const decHours = cd.parseRetryAfterMs({}, 'Resets in 1.5 hours.');
+const decSec = cd.parseRetryAfterMs({}, 'Please retry in 2.5s. Next 10s');
+return { switchErr, getCtor, rmToStr, activeAfterAlias: activeAfter?.alias, hasProtoModel, checkProtoAcc, decHours, decSec };
+`);
+  try {
+    assert.match(protoCheck.result.switchErr, /不存在/);
+    assert.equal(protoCheck.result.getCtor, undefined);
+    assert.equal(protoCheck.result.rmToStr.removed, false);
+    assert.equal(protoCheck.result.activeAfterAlias, 'alice');
+    assert.equal(protoCheck.result.hasProtoModel, false);
+    assert.equal(protoCheck.result.checkProtoAcc.active, false);
+    assert.equal(protoCheck.result.decHours, 90 * 60 * 1000);
+    assert.equal(protoCheck.result.decSec, 2500);
+  } finally { cleanupDir(protoCheck.dir); }
+
+  // 3. Google 通用临时 429 ("Resource has been exhausted (e.g. check quota).") 不得误判为额度耗尽，走短冷却退避
+  const transientCheck = inFakeHome(undefined, `
+const cd = await import(${JSON.stringify(LIB_URL('cooldown.mjs'))});
+const client = await import(${JSON.stringify(LIB_URL('antigravity-client.mjs'))});
+const rawGeneric = '{"error":{"code":429,"message":"Resource has been exhausted (e.g. check quota).","status":"RESOURCE_EXHAUSTED"}}';
+const rawQuota = '{"error":{"code":429,"message":"Individual quota reached. Resets in 2h 15m."}}';
+const clsGeneric = cd.classifyErrorForCooldown(429, rawGeneric, {});
+const clsQuota = cd.classifyErrorForCooldown(429, rawQuota, {});
+const recTransient = cd.recordCooldown('alice', { scope: 'model', modelId: 'gemini-4-neon', status: 429, category: clsGeneric.category, transient: clsGeneric.transient });
+return {
+  genericExplicitQuota: cd.isExplicitQuotaExhausted(rawGeneric),
+  quotaExplicitQuota: cd.isExplicitQuotaExhausted(rawQuota),
+  clsGeneric,
+  clsQuota,
+  recTransientMs: recTransient.remainingMs,
+  friendlyGeneric: client.friendlyAntigravityError(429, rawGeneric),
+  friendlyQuota: client.friendlyAntigravityError(429, rawQuota),
+};
+`);
+  try {
+    assert.equal(transientCheck.result.genericExplicitQuota, false);
+    assert.equal(transientCheck.result.quotaExplicitQuota, true);
+    assert.equal(transientCheck.result.clsGeneric.category, 'rate_limit');
+    assert.equal(transientCheck.result.clsGeneric.transient, true);
+    assert.equal(transientCheck.result.clsQuota.category, 'quota_exhausted');
+    assert.equal(transientCheck.result.clsQuota.transient, false);
+    assert.equal(transientCheck.result.recTransientMs, 10000);
+    assert.match(transientCheck.result.friendlyGeneric, /临时限流/);
+    assert.match(transientCheck.result.friendlyQuota, /额度已用尽/);
+  } finally { cleanupDir(transientCheck.dir); }
+});
+
+t2('发布前专项回归：/v1/messages 去 [ignore] 前缀、429 ErrorInfo/reset after、moveSystemInstruction 安全合并、Claude 空白清理与 v1.0→v1.1 原地升级', async () => {
+  // 1. /v1/messages 不再注入旧版 [ignore] 前缀，且对 Claude tool_choice=tool 收窄函数并降级 VALIDATED
+  const legacyNoSys = anthropic.buildAntigravityRequest({
+    body: {
+      model: 'claude-sonnet-5-5',
+      max_tokens: 4096,
+      messages: [
+        { role: 'user', content: 'hi' },
+        { role: 'assistant', content: [{ type: 'text', text: '   ' }] },
+        { role: 'user', content: 'again' },
+      ],
+      tools: [
+        { name: 'alpha', input_schema: { type: 'object', properties: {} } },
+        { name: 'beta', input_schema: { type: 'object', properties: {} } },
+      ],
+      tool_choice: { type: 'tool', name: 'alpha' },
+    },
+    modelId: 'claude-sonnet-5-5',
+    projectId: 'p',
+    runtimeModel: 'claude-sonnet-5-5-high',
+  });
+  assert.equal(legacyNoSys.payload.request.systemInstruction, undefined);
+  assert.equal(legacyNoSys.payload.request.toolConfig.functionCallingConfig.mode, 'VALIDATED');
+  assert.deepEqual(legacyNoSys.payload.request.tools[0].functionDeclarations.map((d) => d.name), ['alpha']);
+  assert.equal(legacyNoSys.payload.request.contents.length, 1, '空 assistant 被过滤后相邻 user 合并');
+
+  const legacyWithSys = anthropic.buildAntigravityRequest({
+    body: { model: 'gemini-4-carbon', max_tokens: 256, system: 'my system', messages: [{ role: 'user', content: 'hi' }] },
+    modelId: 'gemini-4-carbon',
+    projectId: 'p',
+    runtimeModel: 'gemini-4-carbon-high',
+  });
+  assert.deepEqual(legacyWithSys.payload.request.systemInstruction.parts, [{ text: 'my system' }]);
+
+  // 2. 429 ErrorInfo (QUOTA_EXHAUSTED / quotaResetDelay / reset after / RATE_LIMIT_EXCEEDED)
+  const cdMod = await import('../lib/cooldown.mjs');
+  const clientMod = await import('../lib/antigravity-client.mjs');
+  assert.equal(cdMod.parseRetryAfterMs({}, 'You have exhausted your capacity on this model. Your quota will reset after 2h15m.'), (2 * 60 + 15) * 60 * 1000);
+  const rpcQuotaNoDelay = JSON.stringify({ error: { code: 429, message: 'Resource has been exhausted (e.g. check quota).', details: [{ reason: 'QUOTA_EXHAUSTED' }] } });
+  const rpcQuotaDelay = JSON.stringify({ error: { code: 429, message: 'Resource has been exhausted (e.g. check quota).', details: [{ reason: 'QUOTA_EXHAUSTED', metadata: { quotaResetDelay: '3600s' } }] } });
+  const rpcRateLimit = JSON.stringify({ error: { code: 429, message: 'Too busy', details: [{ reason: 'RATE_LIMIT_EXCEEDED' }] } });
+  assert.equal(cdMod.classifyErrorForCooldown(429, rpcQuotaNoDelay).category, 'quota_exhausted');
+  assert.equal(cdMod.classifyErrorForCooldown(429, rpcQuotaNoDelay).transient, false);
+  assert.equal(cdMod.classifyErrorForCooldown(429, rpcQuotaDelay).retryAfterMs, 3600 * 1000);
+  assert.match(clientMod.friendlyAntigravityError(429, rpcQuotaDelay), /额度已用尽.*1h/);
+  assert.equal(cdMod.classifyErrorForCooldown(429, rpcRateLimit).transient, true);
+
+  // 3. moveSystemInstructionToContents 不注入纯空白 { text: "\n\n" }，不破坏 functionResponse 顺序，也不误塞进非首轮 user
+  const movedNormal = gemini.moveSystemInstructionToContents({
+    request: {
+      systemInstruction: { parts: [{ text: 'SYS' }] },
+      contents: [{ role: 'user', parts: [{ text: 'USER' }] }],
+    },
+  });
+  assert.equal(movedNormal.request.contents[0].parts.length, 1);
+  assert.equal(movedNormal.request.contents[0].parts[0].text, 'SYS\n\nUSER');
+
+  const movedFnFirst = gemini.moveSystemInstructionToContents({
+    request: {
+      systemInstruction: { parts: [{ text: 'SYS' }] },
+      contents: [{ role: 'user', parts: [{ functionResponse: { name: 'f', response: {} } }, { text: 'USER' }] }],
+    },
+  });
+  assert.ok(movedFnFirst.request.contents[0].parts[0].functionResponse, 'functionResponse 保持在最前');
+  assert.equal(movedFnFirst.request.contents[0].parts[1].text, 'SYS\n\nUSER');
+
+  const movedModelFirst = gemini.moveSystemInstructionToContents({
+    request: {
+      systemInstruction: { parts: [{ text: 'SYS' }] },
+      contents: [{ role: 'model', parts: [{ text: 'M' }] }, { role: 'user', parts: [{ text: 'U' }] }],
+    },
+  });
+  assert.equal(movedModelFirst.request.contents[0].role, 'user');
+  assert.equal(movedModelFirst.request.contents[0].parts[0].text, 'SYS');
+
+  // 4. Claude 过滤纯空白 text、删除签名后的空对象 {}，并合并相邻 model 轮次；mergeGeminiChunks 合并无 text 思考签名并丢弃尾随空文本
+  const claudeEdge = gemini.normalizeGeminiRequest({
+    contents: [
+      { role: 'user', parts: [{ text: 'hi' }] },
+      { role: 'model', parts: [{ text: 'a' }, { text: '   ' }, { thoughtSignature: 'stray' }] },
+      { role: 'user', parts: [{ text: '\n\n' }] },
+      { role: 'model', parts: [{ text: 'b' }] },
+      { role: 'user', parts: [{ text: 'next' }] },
+    ],
+  }, 'claude-opus-5-5');
+  assert.equal(claudeEdge.request.contents.length, 3, '中间纯空白 user 被丢弃后相邻 model 轮次合并');
+  assert.deepEqual(claudeEdge.request.contents[1].parts, [{ text: 'a' }, { text: 'b' }]);
+
+  const mergedThoughtSig = gemini.mergeGeminiChunks([
+    { candidates: [{ content: { role: 'model', parts: [{ thought: true, text: 'ponder' }] } }] },
+    { candidates: [{ content: { role: 'model', parts: [{ thought: true, thoughtSignature: 'sig_abc' }] } }], usageMetadata: { promptTokenCount: 10 } },
+    { candidates: [{ content: { role: 'model', parts: [{ functionCall: { name: 'echo', args: {} } }] } }] },
+    { candidates: [{ content: { role: 'model', parts: [{ text: '' }] }, finishReason: 'STOP' }], usageMetadata: {} },
+  ]);
+  assert.equal(mergedThoughtSig.candidates[0].content.parts.length, 2);
+  assert.equal(mergedThoughtSig.candidates[0].content.parts[0].thoughtSignature, 'sig_abc');
+  assert.ok(mergedThoughtSig.candidates[0].content.parts[1].functionCall);
+  assert.equal(mergedThoughtSig.usageMetadata.promptTokenCount, 10, '空 usageMetadata 不覆盖已有计数');
+
+  // 5. v1.0.0 -> v1.1.0 原地升级仿真：旧版 v1.0.0 守护进程被自动替换且旧 OAuth 凭据平滑迁移
+  const upgradeCheck = inFakeHome((home) => {
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity.json'), JSON.stringify({
+      port: 49210,
+      apiKey: 'upgrade-secret-key',
+      providerId: 'zcode-antigravity-plugin',
+      providerName: 'Google Antigravity',
+      enabledModels: ['gemini-4-neon', 'claude-opus-5-5'],
+    }));
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity-oauth.json'), JSON.stringify({
+      refresh: 'legacy-refresh',
+      access: 'legacy-access',
+      expires: Date.now() + 3600000,
+      projectId: 'legacy-proj',
+      email: 'legacy@gmail.com',
+    }));
+  }, `
+const { spawn } = await import('node:child_process');
+const daemon = await import(${JSON.stringify(LIB_URL('daemon.mjs'))});
+const accounts = await import(${JSON.stringify(LIB_URL('accounts.mjs'))});
+const mockCode = \`
+import http from 'node:http';
+import { createHmac } from 'node:crypto';
+const server = http.createServer((req, res) => {
+  const u = new URL(req.url || '/', 'http://127.0.0.1');
+  if (u.pathname === '/health') {
+    const ch = u.searchParams.get('challenge') || '';
+    const body = { ok: true, service: 'zcode-antigravity-gateway', version: '1.0.0', pid: process.pid, port: server.address().port };
+    if (ch) body.proof = createHmac('sha256', 'upgrade-secret-key').update(ch).digest('hex');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+    return;
+  }
+  res.writeHead(404); res.end();
+});
+server.listen(0, '127.0.0.1', () => {
+  console.log('READY:' + server.address().port);
+});
+\`;
+const mockChild = spawn(process.execPath, ['--input-type=module', '-e', mockCode], { stdio: ['ignore', 'pipe', 'pipe'] });
+const mockPort = await new Promise((resolve, reject) => {
+  let buf = '';
+  const timer = setTimeout(() => reject(new Error('mock v1.0.0 timeout')), 5000);
+  mockChild.stdout.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    const m = buf.match(/READY:(\\d+)/);
+    if (m) { clearTimeout(timer); resolve(Number(m[1])); }
+  });
+  mockChild.once('exit', (code) => { clearTimeout(timer); reject(new Error('mock exited ' + code)); });
+});
+try {
+  configMod.updatePluginConfig({ port: mockPort });
+  paths.writeJsonAtomic(paths.statePath(), { pid: mockChild.pid, port: mockPort, startedAt: new Date().toISOString(), version: '1.0.0' }, 0o600);
+  const ensured = await daemon.ensureGateway({ createConfig: false });
+  const healthAfter = await daemon.checkHealth(ensured.port, { apiKey: 'upgrade-secret-key', timeoutMs: 2000 });
+  const migrated = accounts.getActiveAccount();
+  let mockStillAlive = true;
+  try { process.kill(mockChild.pid, 0); } catch { mockStillAlive = false; }
+  return {
+    mockPort,
+    ensuredPort: ensured.port,
+    ensuredPid: ensured.pid,
+    mockPid: mockChild.pid,
+    mockStillAlive,
+    versionAfter: healthAfter?.version,
+    migratedAlias: migrated?.alias,
+    migratedModels: migrated?.enabledModels,
+  };
+} finally {
+  try { await daemon.stopGateway(); } catch {}
+  try { process.kill(mockChild.pid, 'SIGKILL'); } catch {}
+}
+`);
+  try {
+    assert.equal(upgradeCheck.result.ensuredPort, upgradeCheck.result.mockPort, '新网关原地接管同端口');
+    assert.notEqual(upgradeCheck.result.ensuredPid, upgradeCheck.result.mockPid);
+    assert.equal(upgradeCheck.result.mockStillAlive, false, '旧版 v1.0.0 守护进程已被终止');
+    assert.equal(upgradeCheck.result.versionAfter, '1.1.0');
+    assert.equal(upgradeCheck.result.migratedAlias, 'legacy');
+    assert.deepEqual(upgradeCheck.result.migratedModels, ['gemini-4-neon', 'claude-opus-5-5']);
+  } finally { cleanupDir(upgradeCheck.dir); }
+});
+
+for (const pending of extraTests) await pending;
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed > 0) process.exit(1);

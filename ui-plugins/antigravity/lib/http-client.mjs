@@ -213,13 +213,9 @@ export async function googleRequest(url, init = {}) {
 
   const proxyUrl = proxyUrlFor(targetUrl);
   let agent;
+  let tunnel = null;
   if (proxyUrl) {
-    let tunnel;
-    try {
-      tunnel = await openTunnel(proxyUrl, host, port, targetSecure, signal, timeoutMs);
-    } catch (error) {
-      throw error;
-    }
+    tunnel = await openTunnel(proxyUrl, host, port, targetSecure, signal, timeoutMs);
     const mod = targetSecure ? https : http;
     agent = new mod.Agent({ keepAlive: false });
     agent.createConnection = () => tunnel;
@@ -228,6 +224,7 @@ export async function googleRequest(url, init = {}) {
   const mod = targetSecure ? https : http;
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
+      try { tunnel?.destroy(); } catch { /* ignore */ }
       reject(abortReason(signal));
       return;
     }

@@ -1,5 +1,5 @@
 ---
-description: 把当前启用的 Antigravity 模型写入 ZCode 供应商配置（Google Antigravity，google-generative-ai 协议），写入前自动备份。示例：/agy-sync
+description: 把当前激活账号启用的 Antigravity 模型写入 ZCode 供应商配置（Google Antigravity，google-generative-ai 协议），写入前自动备份。示例：/agy-sync
 allowed-tools: Bash(ls:*), Bash(tail:*), Bash(sh:*), Bash(for /d:*)
 ---
 
@@ -28,6 +28,6 @@ for /d %M in ("%USERPROFILE%\.zcode\cli\plugins\cache\*") do @for /d %V in ("%M\
 执行 `<CLI> sync`。
 
 - 成功时把输出里的供应商名、地址、模型列表和备份路径告诉用户，并提醒：**如果 ZCode 模型列表里没有马上出现 `Google Antigravity`，完全退出并重新打开 ZCode 后再选模型**。
-- 如果提示没有可写入的启用模型：先执行 `<CLI> models list` 把可用模型给用户看，让用户用 `/agy-models set <模型id...>` 选好（或让用户直接说 id，执行 `<CLI> models set <id...>`），再重新执行 `<CLI> sync`。不要自己替用户挑模型。
+- 如果提示没有可写入的启用模型：先执行 `<CLI> models available` 把当前账号实际可用模型给用户看，让用户用 `/agy-models set <模型id...>` 选好（或让用户直接说 id，执行 `<CLI> models set <id...>`），再重新执行 `<CLI> sync`。不要自己替用户挑模型。
 - 如果报同名 Provider 不是本插件创建的、拒绝覆盖：告诉用户冲突的 Provider id，不要手动改 ZCode 配置文件，让用户决定是否删除那个同名供应商后再同步。
 - 失败时把错误原文汇报给用户。

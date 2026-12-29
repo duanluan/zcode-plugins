@@ -12,7 +12,7 @@ ZCode 插件市场，市场名 `duanluan-zcode-plugins`。围绕模型接入、t
 | [OpenCodeReview](plugins/open-code-review/README.md) | 1.2.2 | Git 变更行级 AI 评审，结果面板可勾选处理 | **/ocr-setup**、/ocr-delegate-review、/ocr-review、/ocr-scan、/ocr |
 | [Web Search](plugins/web-search/README.md) | 1.0.0 | 多引擎网页搜索与整页抓取，补上不支持原生搜索的供应商（43 个引擎，19 个免 key） | **/web-search-setup**、/web-search-config、/web-search-test、/web-search-doctor、/web-search |
 | [Sub Agent](plugins/subagent/README.md) | 1.0.0 | 给子智能体指定用哪家的哪个模型和哪一档思考等级（供应商顺序、模糊/精确匹配，思考等级模型不支持时自动适配），启动子智能体 | **/subagent-setup**、/subagent、/subagent-list、/subagent-cleanup、/subagent-help |
-| [Antigravity](plugins/antigravity/README.md) | 1.0.0 | 接入 Google Antigravity（Cloud Code Assist）：OAuth 登录 Google 账号，本机网关以 google-generative-ai 协议接入 Gemini 4（默认 carbon/neon/hydrogen/argon）等模型，可配置访问 Google 的代理 | **/agy-setup**、/agy-login、/agy-status、/agy-sync、/agy-models、/agy-proxy、/agy-help、/agy |
+| [Antigravity](plugins/antigravity/README.md) | 1.1.0 | 接入 Google Antigravity（Cloud Code Assist）：多账号隔离档案、混合目录（含 Gemini Helium / Gemini 4 / Claude 5.5 与上游动态发现）、分层冷却熔断与本机 google-generative-ai 网关 | **/agy-setup**、/agy-login、/agy-account、/agy-status、/agy-sync、/agy-models、/agy-proxy、/agy-help、/agy |
 
 点击插件名进入该插件的完整文档。
 

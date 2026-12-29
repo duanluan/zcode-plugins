@@ -4,14 +4,13 @@
 
 import { ensureGateway } from '../lib/daemon.mjs';
 import { loadPluginConfig } from '../lib/config.mjs';
-import { credentialPath } from '../lib/paths.mjs';
-import fs from 'node:fs';
+import { hasAnyAccount } from '../lib/accounts.mjs';
 
 async function main() {
   const config = loadPluginConfig();
   if (!config || !config.apiKey) return;
   if (config.autoStart === false) return;
-  if (!fs.existsSync(credentialPath())) return;
+  if (!hasAnyAccount()) return;
   const res = await ensureGateway({ createConfig: false });
   if (res.running && !res.reused) {
     console.error(`antigravity: 已启动本地网关 http://127.0.0.1:${res.port}`);

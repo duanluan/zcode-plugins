@@ -85,7 +85,8 @@ function matchingModernProviderRules(providerConfig, config) {
 
 function isOwnedModernProviderConfig(providerConfig, config) {
   const rules = matchingModernProviderRules(providerConfig, config);
-  return rules.length > 0 && rules.every((rule) => isOwnedModernProviderRule(rule, config));
+  if (rules.length > 0) return rules.every((rule) => isOwnedModernProviderRule(rule, config));
+  return config.managedProviderId === config.providerId;
 }
 
 function backupFile(file, raw, reason) {
@@ -199,15 +200,21 @@ function buildModelRule(providerId, model) {
       supportsVideo: inputs.has('video'),
       supportsPdf: Boolean(model.supportsPdf),
     },
+    supportsJsonSchemaOutput: Boolean(model.supportsJsonSchemaOutput),
   };
-  if (model.supportsJsonSchemaOutput) properties.supportsJsonSchemaOutput = true;
   const optionSpecs = {
     maxOutputTokens: { max: model.maxTokens },
   };
-  if (model.thinkingStyle === 'level' && Array.isArray(model.reasoningEfforts) && model.reasoningEfforts.length) {
+  if ((model.thinkingStyle === 'level' || model.thinkingStyle === 'budget')
+    && Array.isArray(model.reasoningEfforts) && model.reasoningEfforts.length) {
     optionSpecs.reasoningLevel = {
       values: model.reasoningEfforts,
       map: GOOGLE_GENAI_REASONING_MAP,
+    };
+  } else {
+    optionSpecs.reasoningLevel = {
+      values: ['disabled'],
+      map: '{}',
     };
   }
   return {
@@ -272,24 +279,36 @@ function prepareModernConfig({ providerConfig, owned, config, models }) {
 
   if (!models.length) throw new Error('没有可写入 ZCode 的模型');
   const ids = models.map((model) => model.id);
+  const manualModelIds = new Set(
+    modelRulesRoot.manualProviderModelRules
+      .filter((rule) => isRecord(rule) && rule.providerId === config.providerId && typeof rule.modelId === 'string')
+      .map((rule) => rule.modelId),
+  );
   providerRulesRoot.providerRules.push(buildProviderRule(config, models));
   for (const model of models) {
+    // ZCode 禁止同一 (providerId, modelId) 同时出现在 providerModelRules 与 manualProviderModelRules
+    if (manualModelIds.has(model.id)) continue;
     modelRulesRoot.providerModelRules.push(buildModelRule(config.providerId, model));
   }
 
   const selection = isRecord(cfg.defaultModelSelection) ? cfg.defaultModelSelection : {};
   if (!Object.keys(selection).length || selection.providerId === config.providerId) {
     const chosen = ids.includes(selection.modelId) ? selection.modelId : ids[0];
-    const nextSelection = { providerId: config.providerId, modelId: chosen };
-    if (chosen === 'gemini-3.8-flash' || chosen === 'gemini-3.7-flash') {
-      const chosenModel = models.find((model) => model.id === chosen);
-      const levels = Array.isArray(chosenModel?.reasoningEfforts) ? chosenModel.reasoningEfforts : [];
-      const defaultLevel = levels.includes(chosenModel?.defaultEffort)
-        ? chosenModel.defaultEffort
-        : (levels[levels.length - 1] || 'high');
-      nextSelection.options = { reasoningLevel: defaultLevel };
-    }
-    cfg.defaultModelSelection = nextSelection;
+    const chosenModel = models.find((model) => model.id === chosen);
+    const hasThinking = (chosenModel?.thinkingStyle === 'level' || chosenModel?.thinkingStyle === 'budget')
+      && Array.isArray(chosenModel?.reasoningEfforts) && chosenModel.reasoningEfforts.length > 0;
+    const levels = hasThinking ? chosenModel.reasoningEfforts : ['disabled'];
+    const prevLevel = isRecord(selection.options) && typeof selection.options.reasoningLevel === 'string'
+      ? selection.options.reasoningLevel
+      : '';
+    const defaultLevel = (selection.modelId === chosen && levels.includes(prevLevel))
+      ? prevLevel
+      : (levels.includes(chosenModel?.defaultEffort) ? chosenModel.defaultEffort : levels[levels.length - 1]);
+    cfg.defaultModelSelection = {
+      providerId: config.providerId,
+      modelId: chosen,
+      options: { reasoningLevel: defaultLevel },
+    };
   }
   return next;
 }

@@ -1,6 +1,6 @@
 # zcode-plugins 术语表
 
-ZCode 插件集（zcode-vision、headroom、rtk、open-code-review、subagent）的领域词汇。只收本项目特有概念，通用编程词汇不收。
+ZCode 插件集（zcode-vision、headroom、rtk、open-code-review、subagent、antigravity）的领域词汇。只收本项目特有概念，通用编程词汇不收。
 
 ## UI 插件（通用，ZCode ≥ 3.15.1 桌面本地工作区）
 
@@ -104,7 +104,7 @@ _Avoid_: 厂商名、供应商名（区分不了两种叫法时用全称）
 
 **思考等级（thoughtLevel）**：
 子智能体定义文件里决定子智能体思考强弱的字段，取值必须落在该模型支持的等级列表里（如 disabled、low、high、max）。与 zcode-vision 识别代理条目的 thinking（换算成请求里思考预算的档位）不是一回事。
-_Avoid_: 思考档位（指 zcode-vision 的 thinking 字段时用）、推理等级（reasoningLevel 是内部字段名）
+_Avoid_: 思考档位（指 zcode-vision 的 thinking 字段或 antigravity 的思考档位时用）、推理等级（reasoningLevel 是内部字段名）
 
 **思考等级适配**：
 期望的思考等级不被模型支持时，按强弱序（off<enabled<minimal<low<medium<high<xhigh<max）取不高于期望的最高支持等级；全都高于期望时取最弱的一档；模型没有可配等级时报告并停住，不猜值。
@@ -145,3 +145,29 @@ _Avoid_: 上下文注入、规则注入
 **运行时启动器（runtime launcher）**：
 插件自带的一对小脚本：`runtime.cmd` 给 Linux、macOS 和 Git Bash（要用 sh 调，直接执行会被当成批处理），`runtime-win.cmd` 给 Windows 的 cmd。负责找可用的 JS 运行时来跑插件脚本——PATH 里的 node → 常见安装位置 → ZCode 自带的运行时（ELECTRON_RUN_AS_NODE），所以不要求用户预装 node。rtk、headroom、zcode-vision 的钩子用的是同一对脚本的副本；subagent 的副本多了 Git Bash 下按 Windows 安装位置和注册表找 ZCode 的步骤。
 _Avoid_: 代理、垫片
+
+## Google Antigravity（antigravity）
+
+**供应商网关（provider gateway）**：
+本插件在本机提供的 HTTP 服务，把 Google Antigravity 适配为 ZCode 自定义供应商，供主会话直接作为对话模型使用；与通过 MCP 操控外部桌面应用的子代理桥分属不同插件形态。
+_Avoid_: 反代服务器、子代理桥
+
+**账号档案（account profile）**：
+单个 Google 账号的独立状态单元，包含其登录凭据、项目标识、启用模型清单、上游模型目录缓存与冷却状态；不同档案之间严格隔离，仅支持手动切换，不做自动轮换。
+_Avoid_: 账号池、号池
+
+**激活账号（active account）**：
+当前绑定到唯一 ZCode 供应商并用于发出上游请求的账号档案；切换激活账号时自动按新档案的启用模型清单重同步 ZCode 供应商配置。
+_Avoid_: 当前号、默认账号
+
+**混合目录（hybrid catalog）**：
+由内置已知模型元数据表与上游动态发现的未知非内部模型共同组成的模型清单，兼顾精确能力元数据与上游新模型免发版可用。
+_Avoid_: 静态白名单、硬编码目录
+
+**运行时模型 id（runtime model id）**：
+发送给 Google Antigravity 上游接口的实际模型标识（如 `gemini-helium-xhigh`），由客户端模型 id 与思考档位解析得到，区别于写入 ZCode 配置的客户端模型 id（如 `gemini-helium`）。
+_Avoid_: 内部模型名、真实模型名
+
+**冷却熔断（cooldown）**：
+上游返回限流、额度耗尽或账号拒绝后落盘记录的冷却截止时间（429 按账号×模型级冷却，账号级 403 或凭据失效按整个账号熔断）；冷却期内在本地直接返回错误、不再连续重试上游。
+_Avoid_: 降级、拉黑

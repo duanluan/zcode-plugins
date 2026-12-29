@@ -1,6 +1,6 @@
 {
   "name": "@duanluan/plugin-antigravity",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "Google Antigravity（Cloud Code Assist）模型供应商插件：OAuth 登录、google-generative-ai 本机网关、ZCode 供应商配置同步与代理管理。"
+  "description": "Google Antigravity（Cloud Code Assist）模型供应商插件：多账号档案、混合目录、分层冷却熔断、google-generative-ai 本机网关与 ZCode 供应商同步。"
 }

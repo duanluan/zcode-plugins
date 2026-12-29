@@ -86,8 +86,8 @@
     {
       "name": "antigravity",
       "source": "./antigravity",
-      "version": "1.0.0",
-      "description": "接入 Google Antigravity（Cloud Code Assist）：OAuth 登录 Google 账号，本机网关仅监听 127.0.0.1，以 google-generative-ai 协议把 Gemini 4（默认 gemini-4-carbon/neon/hydrogen/argon）等模型接入 ZCode，用 /agy-sync 写入供应商配置并自动备份；访问 Google 的代理用 /agy-proxy 单独设置（off 直连）。命令：/agy-setup（装后必做）、/agy-login、/agy-status、/agy-sync、/agy-models、/agy-proxy、/agy-help、/agy。",
+      "version": "1.1.0",
+      "description": "接入 Google Antigravity（Cloud Code Assist）：支持多账号隔离档案与手动切换（不做自动轮换）、混合目录（含 Gemini Helium / Gemini 4 / Claude 5.5 及上游动态发现）、分层冷却熔断、自备 OAuth 配置与端到端体检；本机网关仅监听 127.0.0.1，以 google-generative-ai 协议接入 ZCode。命令：/agy-setup（装后必做）、/agy-login、/agy-account、/agy-status、/agy-sync、/agy-models、/agy-proxy、/agy-help、/agy。",
       "category": "developer-tools",
       "tags": [
         "antigravity",

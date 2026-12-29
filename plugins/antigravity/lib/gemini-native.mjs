@@ -420,13 +420,29 @@ function fixCliToolResponse(contents) {
   const contentItems = [];
   const pendingGroups = [];
   let collectedResponses = [];
+  const pushContentItem = (item) => {
+    if (
+      isRecord(item)
+      && item.role === 'user'
+      && Array.isArray(item.parts)
+      && contentItems.length > 0
+      && isRecord(contentItems[contentItems.length - 1])
+      && contentItems[contentItems.length - 1].role === 'user'
+      && Array.isArray(contentItems[contentItems.length - 1].parts)
+    ) {
+      contentItems[contentItems.length - 1].parts.push(...item.parts);
+      return;
+    }
+    contentItems.push(item);
+  };
   const appendResponses = (responses, callNames) => {
     const parts = [];
     responses.forEach((response, index) => {
       const part = normalizeFunctionResponsePart(response, callNames[index]);
       if (part) parts.push(part);
     });
-    if (parts.length) contentItems.push({ parts, role: 'function' });
+    // Google Antigravity（Gemini 4 及新版后端）只接受 user / model 角色，拒绝 role: 'function'。
+    if (parts.length) pushContentItem({ parts, role: 'user' });
   };
   const flushPending = () => {
     while (pendingGroups.length && collectedResponses.length >= pendingGroups[0].responsesNeeded) {
@@ -437,6 +453,22 @@ function fixCliToolResponse(contents) {
     }
   };
 
+  const drainBuffered = ({ clearPending = false } = {}) => {
+    flushPending();
+    if (collectedResponses.length) {
+      const group = pendingGroups[0];
+      const names = group ? group.callNames.slice(0, collectedResponses.length) : [];
+      appendResponses(collectedResponses, names);
+      if (group && !clearPending) {
+        group.responsesNeeded -= collectedResponses.length;
+        group.callNames = group.callNames.slice(collectedResponses.length);
+        if (group.responsesNeeded <= 0) pendingGroups.shift();
+      }
+      collectedResponses = [];
+    }
+    if (clearPending) pendingGroups.length = 0;
+  };
+
   for (const value of contents) {
     if (!isRecord(value)) { contentItems.push(value); continue; }
     const role = value.role;
@@ -444,6 +476,7 @@ function fixCliToolResponse(contents) {
     const responseParts = parts.filter((p) => hasFunctionResponse(p));
     const otherParts = parts.filter((p) => !hasFunctionResponse(p));
     if (role === 'model') {
+      drainBuffered({ clearPending: true });
       const callNames = [];
       for (const part of parts) {
         const fc = getFunctionCall(part);
@@ -457,24 +490,46 @@ function fixCliToolResponse(contents) {
       collectedResponses.push(...responseParts);
       flushPending();
     }
-    if (otherParts.length) contentItems.push({ ...value, parts: otherParts });
+    if (otherParts.length) {
+      drainBuffered({ clearPending: false });
+      pushContentItem({ ...value, role: 'user', parts: otherParts });
+    }
   }
-  flushPending();
-  if (collectedResponses.length) {
-    appendResponses(collectedResponses, []);
-    collectedResponses = [];
-  }
+  drainBuffered({ clearPending: true });
   return contentItems;
 }
 
 function sanitizeGeminiPartSignatures(contents, modelId) {
   const claude = isClaudeModel(modelId);
   const nextContents = [];
+  const pushNormalized = (item) => {
+    if (
+      isRecord(item)
+      && (item.role === 'user' || item.role === 'model')
+      && Array.isArray(item.parts)
+      && nextContents.length > 0
+      && isRecord(nextContents[nextContents.length - 1])
+      && nextContents[nextContents.length - 1].role === item.role
+      && Array.isArray(nextContents[nextContents.length - 1].parts)
+    ) {
+      nextContents[nextContents.length - 1].parts.push(...item.parts);
+      return;
+    }
+    nextContents.push(item);
+  };
   for (const content of Array.isArray(contents) ? contents : []) {
     if (!isRecord(content)) { nextContents.push(content); continue; }
-    if (!Array.isArray(content.parts)) { nextContents.push(content); continue; }
+    if (!Array.isArray(content.parts)) { pushNormalized(content); continue; }
     const isModelTurn = content.role === 'model';
     if (claude) {
+      // Claude 拒绝空串、纯空白 text 块以及删除签名后的空对象 {}
+      const isEmptyClaudePart = (p) => !hasFunctionCall(p)
+        && !hasFunctionResponse(p)
+        && !p.inlineData
+        && !p.fileData
+        && !p.executableCode
+        && !p.codeExecutionResult
+        && (typeof p.text !== 'string' || p.text.trim() === '');
       const parts = [];
       for (const rawPart of content.parts) {
         if (!isRecord(rawPart)) { parts.push(rawPart); continue; }
@@ -487,23 +542,26 @@ function sanitizeGeminiPartSignatures(contents, modelId) {
         }
         if (!isModelTurn) {
           if (sig.found) deleteAllPartSignatures(part);
+          if (isEmptyClaudePart(part)) continue;
           parts.push(part);
           continue;
         }
         if (part.thought === true) {
           const text = typeof part.text === 'string' ? part.text.trim() : '';
-          if (!text || !sig.value) continue;
+          const sigVal = typeof sig.value === 'string' ? sig.value.trim() : '';
+          if (!text || !sigVal || sigVal === SKIP_THOUGHT_SIGNATURE) continue;
           deleteAllPartSignatures(part);
-          part.thoughtSignature = sig.value;
+          part.thoughtSignature = sigVal;
           parts.push(part);
           continue;
         }
         if (sig.found) deleteAllPartSignatures(part);
+        if (isEmptyClaudePart(part)) continue;
         parts.push(part);
       }
       if (parts.length) {
         content.parts = parts;
-        nextContents.push(content);
+        pushNormalized(content);
       }
       continue;
     }
@@ -520,6 +578,7 @@ function sanitizeGeminiPartSignatures(contents, modelId) {
         continue;
       }
       if (!isModelTurn) {
+        if (sig.found) deleteAllPartSignatures(part);
         parts.push(part);
         continue;
       }
@@ -542,7 +601,7 @@ function sanitizeGeminiPartSignatures(contents, modelId) {
     }
     if (parts.length) {
       content.parts = parts;
-      nextContents.push(content);
+      pushNormalized(content);
     }
   }
   return nextContents;
@@ -563,9 +622,9 @@ function sessionIdOf(contents) {
   return `-${value.toString()}`;
 }
 
-export function normalizeGeminiRequest(body, modelId) {
+export function normalizeGeminiRequest(body, modelId, extraModels) {
   if (!isRecord(body)) throw new Error('请求体必须是 JSON 对象');
-  const model = getModel(modelId);
+  const model = getModel(modelId, extraModels);
   const req = structuredClone(body);
   delete req.model;
   for (const [snake, camel] of [
@@ -587,6 +646,21 @@ export function normalizeGeminiRequest(body, modelId) {
   } else if (isRecord(req.systemInstruction) && !req.systemInstruction.parts && typeof req.systemInstruction.text === 'string') {
     req.systemInstruction = { parts: [{ text: req.systemInstruction.text }] };
   }
+  if (isRecord(req.toolConfig)) req.toolConfig = camelizeObjectKeys(req.toolConfig);
+  // Antigravity 上的 Claude 思考模型（5.5 / 4.6）不支持 tool_choice="any" / "tool"，
+  // 降级为 VALIDATED 并把 allowedFunctionNames 尽量收窄到函数声明清单，同时保留思考配置。
+  let claudeAllowedTools = null;
+  if (isClaudeModel(modelId) && isRecord(req.toolConfig?.functionCallingConfig)) {
+    const fcc = req.toolConfig.functionCallingConfig;
+    if (String(fcc.mode || '').toUpperCase() === 'ANY') {
+      fcc.mode = 'VALIDATED';
+      if (Array.isArray(fcc.allowedFunctionNames) && fcc.allowedFunctionNames.length) {
+        claudeAllowedTools = fcc.allowedFunctionNames.map((n) => String(n ?? '')).filter(Boolean);
+      }
+      delete fcc.allowedFunctionNames;
+    }
+  }
+
   if (isRecord(req.generationConfig)) {
     const nextConfig = {};
     for (const [rawKey, rawValue] of Object.entries(req.generationConfig)) {
@@ -597,26 +671,77 @@ export function normalizeGeminiRequest(body, modelId) {
         nextConfig[key] = camelizeObjectKeys(rawValue);
       }
     }
-    if (model?.thinkingStyle === 'level' && isRecord(nextConfig.thinkingConfig)
-      && nextConfig.thinkingConfig.thinkingLevel !== undefined) {
-      nextConfig.thinkingConfig.thinkingLevel = resolveReasoningEffort(model, nextConfig.thinkingConfig.thinkingLevel);
+    if (isRecord(nextConfig.thinkingConfig)) {
+      if (model?.thinkingStyle === 'none') {
+        delete nextConfig.thinkingConfig;
+      } else if (model?.thinkingStyle === 'level') {
+        if (nextConfig.thinkingConfig.thinkingLevel !== undefined) {
+          const resolvedLevel = resolveReasoningEffort(model, nextConfig.thinkingConfig.thinkingLevel);
+          if (resolvedLevel === 'off') {
+            delete nextConfig.thinkingConfig;
+          } else {
+            nextConfig.thinkingConfig.thinkingLevel = resolvedLevel;
+          }
+        } else if (nextConfig.thinkingConfig.thinkingBudget !== undefined && Number(nextConfig.thinkingConfig.thinkingBudget) <= 0) {
+          delete nextConfig.thinkingConfig;
+        }
+      } else if (model?.thinkingStyle === 'budget') {
+        const tc = nextConfig.thinkingConfig;
+        const modelMax = model.maxTokens || 64000;
+        const explicitMax = Number(nextConfig.maxOutputTokens);
+        const hasExplicitMax = Number.isFinite(explicitMax) && explicitMax > 0;
+        const rawLevel = tc.thinkingLevel;
+        const rawBudget = tc.thinkingBudget !== undefined ? Number(tc.thinkingBudget) : NaN;
+        let desiredBudget;
+        if (rawLevel !== undefined) {
+          const effort = resolveReasoningEffort(model, rawLevel);
+          if (effort !== 'off') {
+            desiredBudget = Number.isFinite(rawBudget) && rawBudget > 0
+              ? Math.floor(rawBudget)
+              : ({ low: 2048, medium: 8192, high: 24576, xhigh: 32768 }[effort] || 16384);
+          }
+        } else if (Number.isFinite(rawBudget) && rawBudget > 0) {
+          desiredBudget = Math.floor(rawBudget);
+        }
+        if (desiredBudget === undefined) {
+          delete nextConfig.thinkingConfig;
+        } else {
+          const maxOut = hasExplicitMax
+            ? Math.max(1, Math.min(Math.floor(explicitMax), modelMax))
+            : modelMax;
+          if (maxOut <= 1024) {
+            delete nextConfig.thinkingConfig;
+          } else {
+            const budget = Math.max(1024, Math.min(desiredBudget, maxOut - 1));
+            nextConfig.thinkingConfig = { thinkingBudget: budget, includeThoughts: true };
+            if (!hasExplicitMax) {
+              // Anthropic 要求 max_tokens > thinking.budget_tokens；客户端未显式传 maxOutputTokens 时补足安全上限
+              nextConfig.maxOutputTokens = Math.min(modelMax, Math.max(budget + 8192, 8192));
+            }
+          }
+        }
+      }
     }
     req.generationConfig = nextConfig;
   }
-  if (isRecord(req.toolConfig)) req.toolConfig = camelizeObjectKeys(req.toolConfig);
 
   const toolNames = createToolNameMap(req);
   const contents = Array.isArray(req.contents) ? req.contents : [];
   let previousRole = '';
   for (const content of contents) {
     if (!isRecord(content)) continue;
+    if (Array.isArray(content.parts)) content.parts = content.parts.map(normalizePart);
     let role = content.role;
-    if (role !== 'user' && role !== 'model') {
+    const isToolTurn = role === 'function' || role === 'tool'
+      || (Array.isArray(content.parts) && content.parts.some((p) => hasFunctionResponse(p)));
+    if (isToolTurn) {
+      role = 'user';
+      content.role = 'user';
+    } else if (role !== 'user' && role !== 'model') {
       role = (!previousRole || previousRole === 'model') ? 'user' : 'model';
       content.role = role;
     }
     previousRole = role;
-    if (Array.isArray(content.parts)) content.parts = content.parts.map(normalizePart);
   }
   rewriteFunctionNames(contents, req.toolConfig, toolNames);
   req.contents = fixCliToolResponse(contents);
@@ -658,8 +783,23 @@ export function normalizeGeminiRequest(body, modelId) {
           }
           kept.push(decl);
         }
-        if (kept.length) tool.functionDeclarations = kept;
-        else delete tool.functionDeclarations;
+        if (claudeAllowedTools && claudeAllowedTools.length) {
+          const allowedSet = new Set(
+            claudeAllowedTools.map((orig) => toolNames.originalToSanitized.get(orig) || toolNames.register(orig)),
+          );
+          const narrowed = kept.filter((decl) => allowedSet.has(decl.name));
+          if (narrowed.length) {
+            tool.functionDeclarations = narrowed;
+          } else if (kept.length) {
+            tool.functionDeclarations = kept;
+          } else {
+            delete tool.functionDeclarations;
+          }
+        } else if (kept.length) {
+          tool.functionDeclarations = kept;
+        } else {
+          delete tool.functionDeclarations;
+        }
       }
       if (Object.keys(tool).length) toolItems.push(tool);
     }
@@ -672,8 +812,8 @@ export function normalizeGeminiRequest(body, modelId) {
   return { request: req, toolNameMap: toolNames.sanitizedToOriginal };
 }
 
-export function buildAntigravityGeminiRequest({ body, modelId, projectId, runtimeModel }) {
-  const { request, toolNameMap } = normalizeGeminiRequest(body, modelId);
+export function buildAntigravityGeminiRequest({ body, modelId, projectId, runtimeModel, extraModels }) {
+  const { request, toolNameMap } = normalizeGeminiRequest(body, modelId, extraModels);
   const payload = {
     project: projectId,
     model: runtimeModel,
@@ -686,23 +826,41 @@ export function buildAntigravityGeminiRequest({ body, modelId, projectId, runtim
 }
 
 // 部分账号（免费层/新版后端）带 systemInstruction 请求会返回 429 Resource exhausted；
-// 收到该响应时把系统指令合并进首条 user 内容再重试。
+// 收到该响应时把系统指令合并进首条 user 内容再重试（绝不注入纯空白 text 块，也不打乱 functionResponse 顺序）。
 export function moveSystemInstructionToContents(payload) {
   if (!isRecord(payload) || !isRecord(payload.request)) return payload;
   const systemInstruction = payload.request.systemInstruction;
   if (!systemInstruction) return payload;
-  let parts;
-  if (typeof systemInstruction === 'string') parts = [{ text: systemInstruction }];
-  else if (Array.isArray(systemInstruction.parts)) parts = structuredClone(systemInstruction.parts);
-  else if (typeof systemInstruction.text === 'string') parts = [{ text: systemInstruction.text }];
+  let rawParts;
+  if (typeof systemInstruction === 'string') rawParts = [{ text: systemInstruction }];
+  else if (Array.isArray(systemInstruction.parts)) rawParts = structuredClone(systemInstruction.parts);
+  else if (typeof systemInstruction.text === 'string') rawParts = [{ text: systemInstruction.text }];
   else return payload;
+  const parts = rawParts.filter((p) => {
+    if (!isRecord(p)) return false;
+    if (typeof p.text === 'string') return p.text.trim() !== '';
+    return Boolean(p.inlineData || p.fileData);
+  });
   if (!parts.length) return payload;
   const next = structuredClone(payload);
   delete next.request.systemInstruction;
   const contents = Array.isArray(next.request.contents) ? next.request.contents : [];
-  const firstUser = contents.find((content) => isRecord(content) && content.role === 'user' && Array.isArray(content.parts));
-  if (firstUser) {
-    firstUser.parts = [...parts, { text: '\n\n' }, ...firstUser.parts];
+  const first = contents[0];
+  if (isRecord(first) && first.role === 'user' && Array.isArray(first.parts)) {
+    let insertIdx = 0;
+    while (insertIdx < first.parts.length && hasFunctionResponse(first.parts[insertIdx])) {
+      insertIdx += 1;
+    }
+    const target = first.parts[insertIdx];
+    const lastSys = parts[parts.length - 1];
+    const isPlainTextPart = (p) => isRecord(p) && typeof p.text === 'string' && !p.thought
+      && !hasFunctionCall(p) && !hasFunctionResponse(p) && !p.inlineData && !p.fileData;
+    if (isPlainTextPart(lastSys) && isPlainTextPart(target)) {
+      target.text = `${lastSys.text}\n\n${target.text}`;
+      if (parts.length > 1) first.parts.splice(insertIdx, 0, ...parts.slice(0, -1));
+    } else {
+      first.parts.splice(insertIdx, 0, ...parts);
+    }
   } else {
     contents.unshift({ role: 'user', parts });
   }
@@ -777,7 +935,7 @@ export function mergeGeminiChunks(chunks) {
     if (!isRecord(chunk)) continue;
     if (chunk.modelVersion) modelVersion = chunk.modelVersion;
     if (chunk.responseId) responseId = chunk.responseId;
-    if (isRecord(chunk.usageMetadata)) usageMetadata = chunk.usageMetadata;
+    if (isRecord(chunk.usageMetadata) && Object.keys(chunk.usageMetadata).length > 0) usageMetadata = chunk.usageMetadata;
     if (isRecord(chunk.promptFeedback)) promptFeedback = chunk.promptFeedback;
     for (const key of Object.keys(chunk)) {
       if (['candidates', 'modelVersion', 'responseId', 'usageMetadata', 'promptFeedback', 'cpaUsageMetadata'].includes(key)) continue;
@@ -800,7 +958,31 @@ export function mergeGeminiChunks(chunks) {
         if (!Array.isArray(target.content.parts)) target.content.parts = [];
         for (const part of srcParts) {
           const last = target.content.parts[target.content.parts.length - 1];
-          const isPlainText = (p) => isRecord(p) && typeof p.text === 'string' && !isRecord(p.functionCall) && !isRecord(p.function_call) && !isRecord(p.function_response) && !isRecord(p.functionResponse);
+          const hasRichPayload = (p) => isRecord(p) && (
+            isRecord(p.functionCall) || isRecord(p.function_call)
+            || isRecord(p.function_response) || isRecord(p.functionResponse)
+            || isRecord(p.inlineData) || isRecord(p.inline_data)
+            || isRecord(p.fileData) || isRecord(p.file_data)
+            || isRecord(p.executableCode) || isRecord(p.executable_code)
+            || isRecord(p.codeExecutionResult) || isRecord(p.code_execution_result)
+          );
+          const isPlainText = (p) => isRecord(p) && typeof p.text === 'string' && !hasRichPayload(p);
+          const isSigOnly = isRecord(part) && part.text === undefined && !hasRichPayload(part) && getPartSignature(part).found;
+          if (isSigOnly && isPlainText(last) && Boolean(last.thought) === Boolean(part.thought) && !getPartSignature(last).found) {
+            for (const [key, value] of Object.entries(part)) {
+              if (key !== 'text') last[key] = value;
+            }
+            continue;
+          }
+          // 跳过流末尾附带的空无签名占位文本块，避免污染多轮回放
+          if (
+            isPlainText(part)
+            && part.text === ''
+            && !getPartSignature(part).found
+            && target.content.parts.length > 0
+          ) {
+            continue;
+          }
           const canMerge = isPlainText(last) && isPlainText(part) && Boolean(last.thought) === Boolean(part.thought);
           if (canMerge) {
             const lastSig = getPartSignature(last).found;

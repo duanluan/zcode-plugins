@@ -1,5 +1,5 @@
 ---
-description: 查看 Antigravity 插件状态：登录账号、本地网关、ZCode 供应商配置是否写入、当前启用模型与账号额度。
+description: 查看 Antigravity 插件状态：激活账号与档案数、本地网关、冷却熔断、ZCode 供应商配置、当前启用模型与 5小时/周额度。
 argument-hint: [--no-quota] [--json]
 allowed-tools: Bash(ls:*), Bash(tail:*), Bash(sh:*), Bash(for /d:*)
 ---
@@ -29,10 +29,11 @@ for /d %M in ("%USERPROFILE%\.zcode\cli\plugins\cache\*") do @for /d %V in ("%M\
 - 用户给了参数：执行 `<CLI> status <参数1> <参数2> ...`（`$ARGUMENTS` 里的每个原始参数分别加双引号）。
 - 用户没给参数：执行 `<CLI> status`。
 
-把输出原样汇报给用户（状态、账号邮箱、网关端口、供应商配置、额度）。按输出里的问题给下一步建议：
+把输出原样汇报给用户（激活账号、档案数、网关端口、冷却熔断、供应商配置与 5小时/周额度）。按输出里的问题给下一步建议：
 
 - 配置未初始化或未登录 → 运行 `/agy-setup` 或 `/agy-login`。
-- 代理显示“直连”，且登录或请求报 `fetch failed`、超时 → 询问用户本机 HTTP 代理地址，用 `/agy-proxy <地址>` 设置后重试。
+- 代理显示“直连”或连接失败 → 运行 `/agy doctor` 诊断，或用 `/agy-proxy <地址>` 设置代理后重试。
 - 网关未运行 → 运行 `/agy-sync`（会自动拉起网关），或 `/agy start`。
+- 存在活跃冷却熔断 → 运行 `/agy cooldown status` 查看详情，确认恢复后可用 `/agy cooldown clear` 解除。
 - ZCode 供应商配置未写入或地址与网关端口不一致 → 运行 `/agy-sync`。
-- 额度读取失败 → 把错误原文给用户；可先 `/agy-login` 重新登录再试。
+- 额度读取失败 → 把错误原文给用户；可先运行 `/agy doctor` 排查代理与上游认证，或 `/agy-login` 重新登录再试。

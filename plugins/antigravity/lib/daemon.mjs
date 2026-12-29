@@ -7,21 +7,21 @@ import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { healthProof } from './gateway.mjs';
+import { VERSION, healthProof } from './gateway.mjs';
 import {
   loadPluginConfig,
   ensurePluginConfig,
-  savePluginConfig,
   normalizeProxyUrl,
+  updatePluginConfig,
 } from './config.mjs';
 import {
-  credentialPath,
   logPath,
   lockDir,
   readJsonSafe,
   statePath,
   writeJsonAtomic,
 } from './paths.mjs';
+import { hasAnyAccount } from './accounts.mjs';
 import { updateManagedBaseURLIfNeeded } from './provider-sync.mjs';
 
 const CLI_PATH = fileURLToPath(new URL('./cli.mjs', import.meta.url));
@@ -166,6 +166,20 @@ function canConnectPort(host, port, timeoutMs = 350) {
   });
 }
 
+export async function probeProxyConnectivity(proxyUrl, timeoutMs = 1500) {
+  if (!proxyUrl) return { ok: true, skipped: true };
+  try {
+    const parsed = new URL(proxyUrl);
+    const host = parsed.hostname.replace(/^\[|\]$/g, '');
+    const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+    const started = Date.now();
+    const ok = await canConnectPort(host, port, timeoutMs);
+    return { ok, host, port, ms: Date.now() - started };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 export async function describeAntigravityProxy(config) {
   const configured = normalizeProxyUrl(config?.proxy);
   if (configured) return { url: configured, source: 'config' };
@@ -244,22 +258,48 @@ function appendLogFileReady() {
   } catch { /* 日志文件失败不阻塞启动 */ }
 }
 
+async function terminateStaleDaemon(port, health, apiKey) {
+  const pid = Number(health?.pid);
+  if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
+    try { process.kill(pid, 'SIGTERM'); } catch { /* ignore */ }
+    const deadline = Date.now() + 3000;
+    while (Date.now() < deadline) {
+      await sleep(100);
+      if (!(await checkHealth(port, { apiKey }))) break;
+    }
+    if (await checkHealth(port, { apiKey })) {
+      try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
+      await sleep(150);
+    }
+  }
+  try { fs.unlinkSync(statePath()); } catch { /* ignore */ }
+}
+
 async function chooseAndStart(config) {
   const existingState = readJsonSafe(statePath(), null);
   if (existingState && Number.isInteger(existingState.port)) {
     const health = await checkHealth(existingState.port, { apiKey: config.apiKey });
-    if (health) return { port: existingState.port, pid: health.pid || existingState.pid, reused: true };
+    if (health) {
+      if (!health.version || health.version === VERSION) {
+        return { port: existingState.port, pid: health.pid || existingState.pid, reused: true };
+      }
+      // 升级后旧版守护进程仍在运行时，先停旧进程再原地拉起新版，避免 v1.1.0 命令打到 v1.0.0 网关
+      await terminateStaleDaemon(existingState.port, health, config.apiKey);
+    }
   }
   const configuredPort = config.port;
   const configuredHealth = await checkHealth(configuredPort, { apiKey: config.apiKey });
   if (configuredHealth) {
-    writeJsonAtomic(statePath(), {
-      pid: configuredHealth.pid || process.pid,
-      port: configuredPort,
-      startedAt: new Date().toISOString(),
-      version: configuredHealth.version,
-    }, 0o600);
-    return { port: configuredPort, pid: configuredHealth.pid, reused: true };
+    if (!configuredHealth.version || configuredHealth.version === VERSION) {
+      writeJsonAtomic(statePath(), {
+        pid: configuredHealth.pid || process.pid,
+        port: configuredPort,
+        startedAt: new Date().toISOString(),
+        version: configuredHealth.version,
+      }, 0o600);
+      return { port: configuredPort, pid: configuredHealth.pid, reused: true };
+    }
+    await terminateStaleDaemon(configuredPort, configuredHealth, config.apiKey);
   }
 
   let port = configuredPort;
@@ -318,8 +358,7 @@ async function chooseAndStart(config) {
         } catch (error) {
           console.error(`[antigravity] 更新 ZCode 供应商端口失败（继续启动网关）：${error?.message || error}`);
         }
-        savePluginConfig({ ...config, port });
-        config = { ...config, port };
+        config = updatePluginConfig({ port });
       }
       return { port, pid: health.pid || child.pid, reused: false };
     }
@@ -340,7 +379,7 @@ export async function ensureGateway({ createConfig = false } = {}) {
     if (!createConfig) return { configured: false, running: false };
     config = ensurePluginConfig();
   }
-  if (!createConfig && !fs.existsSync(credentialPath())) {
+  if (!createConfig && !hasAnyAccount()) {
     // 还没登录过：不起网关（避免安装后无意义常驻）
     return { configured: true, running: false, reason: 'not-logged-in' };
   }
@@ -390,7 +429,13 @@ export async function stopGateway() {
 }
 
 export async function gatewayStatus() {
-  const config = loadPluginConfig();
+  let config = null;
+  let configError = '';
+  try {
+    config = loadPluginConfig();
+  } catch (error) {
+    configError = error instanceof Error ? error.message : String(error);
+  }
   const state = readJsonSafe(statePath(), null);
   const firstPort = state?.port || config?.port;
   let port = firstPort;
@@ -409,6 +454,7 @@ export async function gatewayStatus() {
     pid: health?.pid || state?.pid || null,
     state,
     health,
+    ...(configError ? { configError } : {}),
   };
 }
 

@@ -1,6 +1,6 @@
 ---
-description: Google Antigravity 供应商管理（命令 /agy）：查看状态、登录、同步供应商配置、管理启用模型、看额度、配置代理、测试调用路径。示例：/agy status ｜ /agy sync ｜ /agy models list ｜ /agy-proxy status ｜ /agy test
-argument-hint: [status|login|logout|sync|unsync|models|quota|proxy|test|start|stop|restart|doctor]
+description: Google Antigravity 供应商管理（命令 /agy）：查看状态、多账号档案、登录、同步供应商配置、管理模型、冷却熔断、代理、体检与测试。示例：/agy status ｜ /agy account list ｜ /agy cooldown status ｜ /agy doctor ｜ /agy test --tools
+argument-hint: [status|login|logout|account|cooldown|sync|unsync|models|quota|proxy|test|start|stop|restart|doctor]
 allowed-tools: Bash(ls:*), Bash(tail:*), Bash(sh:*), Bash(for /d:*)
 ---
 
@@ -29,4 +29,4 @@ for /d %M in ("%USERPROFILE%\.zcode\cli\plugins\cache\*") do @for /d %V in ("%M\
 - 用户给了参数：执行 `<CLI> <参数1> <参数2> ...`（`$ARGUMENTS` 里的每个原始参数分别加双引号）。
 - 用户没给参数：执行 `<CLI> status`。
 
-把命令输出原样汇报给用户；失败时把错误原因说清楚，不要省略错误信息。子命令：`status` 看状态与额度，`login`/`logout` 登录或退出，`sync`/`unsync` 写入或删除 ZCode 供应商配置，`models` 管理启用模型（`available` 查看当前账号可用模型），`quota` 看额度，`proxy [status|<url>|off]` 查看或设置访问 Google 的 HTTP 代理，`test [模型id]` 发一条小请求验证调用路径，`doctor` 检查配置，`start`/`stop`/`restart` 管理本地网关。登录或同步细节分别见 `/agy-login`、`/agy-sync`；代理、帮助见 `/agy-proxy`、`/agy-help`。
+把命令输出原样汇报给用户；失败时把错误原因说清楚，不要省略错误信息。子命令：`status` 看状态与额度，`login`/`logout` 登录或退出，`account [list|add|use|rename|remove]` 管理多账号档案，`cooldown [status|clear]` 查看或清除冷却熔断，`sync`/`unsync` 写入或删除 ZCode 供应商配置，`models` 管理启用模型（含上游动态发现模型），`quota` 看额度，`proxy [status|<url>|off]` 查看或设置访问 Google 的 HTTP 代理，`test [模型id] [--tools]` 发小请求验证（`--tools` 测工具回环），`doctor [--offline]` 分层端到端体检，`start`/`stop`/`restart` 管理本地网关。登录、账号或同步细节分别见 `/agy-login`、`/agy-account`、`/agy-sync`；代理、帮助见 `/agy-proxy`、`/agy-help`。
