@@ -27,7 +27,8 @@ Google Antigravity（Cloud Code Assist）使用 Google OAuth 授权，请求格�
 
 1. 在 ZCode 插件市场安装并启用 **Antigravity**，打开一个新会话。
 2. 运行 `/agy-setup`。
-3. 向导会先查看当前状态：
+3. 向导会先查看当前状态与代理：
+   - 已有配置、环境变量或自动探测到本地代理时直接使用；若未检测到可用代理（且未手动 `/agy-proxy off`），会先询问是否设置 HTTP 代理或直接直连。
    - 未登录时打开浏览器进行 Google 授权；打不开浏览器时，把命令输出的授权链接复制到浏览器打开。
    - 已经登录时会询问保持当前账号还是登录/新增账号（按返回邮箱自动匹配更新或新建档案，不误覆盖其他号）。
 4. 登录完成后，向导会列出当前账号实际可用的模型（含内置已知模型与上游动态发现模型），让你选择要启用的模型，然后写入 ZCode 供应商配置并发送一条小请求验证。
@@ -80,7 +81,7 @@ Google Antigravity（Cloud Code Assist）使用 Google OAuth 授权，请求格�
 
 上下文按官方与 ZCode 规则写为 1048576，最大输出 65536，输入支持文本 / 图片 / 音频 / 视频 / PDF。
 
-插件还内置了 Gemini 4 Argon、Gemini 3.8 / 3.7 / 3.6 / 3.5 Flash、Gemini 3.1 Pro、Gemini 3 Flash、Claude Opus / Sonnet 4.6、Claude Opus / Sonnet 5.5（已支持在 `google-generative-ai` 下选择思考档位并自动映射为 `thinkingBudget`）、GPT-OSS 120B 等模型；对于 Google 后续新发布但尚未写入内置表的非内部模型，网关会自动以 `[上游发现]` 标记列在 `/agy-models` 中（默认停用），手动 `enable` 并 `/agy-sync` 即可直接使用。
+插件还内置了 Gemini 4 Argon、Gemini 3.8 / 3.7 / 3.6 / 3.5 Flash、Gemini 3.1 Pro、Gemini 3 Flash、Gemini 3.1 Flash Image、Nano Banana 3、Claude Opus / Sonnet 4.6、Claude Opus / Sonnet 5.5（已支持在 `google-generative-ai` 下选择思考档位并自动映射为 `thinkingBudget`）、GPT-OSS 120B 等模型；对于 Google 后续新发布但尚未写入内置表的非内部模型，网关会自动以 `[上游发现]` 标记列在 `/agy-models` 中（默认停用），手动 `enable` 并 `/agy-sync` 即可直接使用。
 
 ## 工作原理
 
@@ -145,12 +146,13 @@ Google Cloud Code Assist（主备顺序回退）
 
 1. `~/.zcode/antigravity.json` 里保存的 `proxy`（用 `/agy-proxy <地址>` 设置）
 2. 环境变量 `HTTPS_PROXY` / `https_proxy` / `HTTP_PROXY` / `http_proxy` / `ALL_PROXY` / `all_proxy`
-3. 自动探测本机代理 `127.0.0.1:7897`、`127.0.0.1:7890`、`127.0.0.1:10809`
+3. 自动探测本机常见代理端口：`127.0.0.1:7897`、`7890`、`10809`、`10808`、`1087`、`6152`、`2080`、`1080`
 4. 以上都没有时直连
 
 - `/agy-proxy status` 查看当前生效代理和已保存配置
 - `/agy-proxy http://127.0.0.1:7897` 保存代理地址并启用代理（可以省略 `http://`），只支持 HTTP / HTTPS 代理，不支持 SOCKS；正在运行的网关会自动重启
 - `/agy-proxy off` 清除已保存的代理并改为直连
+- 自动模式下运行中的网关会在请求和登录回调前自动刷新本机代理状态（例如先开 ZCode、后开代理），遇到代理变更无需手动重启；执行命令时若检测到运行中网关与当前代理配置不一致也会自动重载
 
 **和 zcode-pro 代理链的关系**：zcode-pro 的代理链（包括链里的 custom 代理节点）不会让本插件的 Google 请求走它。要让 Google 访问经过代理，请直接使用 `/agy-proxy <代理地址>`；需要直连时用 `/agy-proxy off`。
 
@@ -189,6 +191,7 @@ Windows 下 `~` 对应 `%USERPROFILE%`。
 - 遇到任何异常先跑 `/agy doctor`：按配置 → 代理端口 → 账号档案 → 冷却熔断 → 网关版本/端口 → 上游连通 → ZCode 同步逐层定位
 - 模型列表里没有 `Google Antigravity` 或新启用模型：运行 `/agy-sync` 后完全退出并重新打开 ZCode
 - 代理连接失败：先看 `/agy doctor` 与 `/agy-proxy status`，确认代理端口在监听或用 `/agy-proxy off` 切直连
+- 报 `User location is not supported`（地区不受支持）但 `/agy doctor` 全绿：因为登录检查与模型目录接口不触发 Gemini 推理层的地区校验。检查代理分流规则里 `daily-cloudcode-pa.googleapis.com` / `cloudcode-pa.googleapis.com` 实际走的节点，换一个干净的美/日/新节点，并在 `https://policies.google.com/terms` 核对 Google 账号关联国家；如启用了 Claude 模型，可用 `/agy test claude-sonnet-5-5` 交叉验证
 - 报冷却熔断：运行 `/agy cooldown status` 看剩余冷却时间；确认恢复后可用 `/agy cooldown clear` 手动解除
 - 升级后仍走旧网关：运行 `/agy restart` 重启本地网关进程
 

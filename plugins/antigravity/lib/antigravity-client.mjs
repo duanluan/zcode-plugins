@@ -123,13 +123,15 @@ export function classifyNetworkError(error, url) {
       { category: 'proxy_error' },
     );
   }
+  const channel = activeProxy ? `经代理 ${maskProxyUrl(activeProxy.toString())}` : '当前直连';
+  const codeLabel = typeof code === 'string' && code ? code : '';
   if (isAbortOrTimeout(error)) {
     if (error instanceof AntigravityHttpError) return error;
-    return new AntigravityHttpError(504, `Antigravity 请求超时${code ? ` (${code})` : ''}`, '', { category: 'timeout' });
+    return new AntigravityHttpError(504, `Antigravity 请求超时（${channel}${codeLabel ? `，${codeLabel}` : ''}）`, '', { category: 'timeout' });
   }
   return new AntigravityHttpError(
     502,
-    `Antigravity 网络请求失败：${raw}${detail && !raw.includes(detail) ? ` (${detail})` : ''}`,
+    `Antigravity 网络请求失败（${channel}）：${raw}${detail && !raw.includes(detail) ? ` (${detail})` : ''}`,
     '',
     { category: 'network_error' },
   );
@@ -194,10 +196,19 @@ function errorMessageFromBody(text) {
   return String(text || '');
 }
 
+const LOCATION_UNSUPPORTED_RE = /User location is not supported|LOCATION_NOT_ELIGIBLE/i;
+
+function friendlyLocationError(message) {
+  return `Antigravity 拒绝了请求（地区不受支持：${message}）。常见原因：1) 代理规则把 daily-cloudcode-pa.googleapis.com / cloudcode-pa.googleapis.com 分流到了香港等不支持地区；2) 当前出口 IP 被 Google 判为不支持地区（即使第三方查询显示美/日/台，换一个干净的美/日/新节点通常可解决）；3) Google 账号服务条款关联国家不在支持列表（可在 https://policies.google.com/terms 查看）。若已启用 Claude 模型，可运行 /agy test claude-sonnet-5-5 交叉验证是否仅 Gemini 受地区校验影响。`;
+}
+
 export function friendlyAntigravityError(status, text) {
   const message = errorMessageFromBody(text).slice(0, 500);
   if (/This version of Antigravity is no longer supported/i.test(message)) {
     return `Antigravity 客户端版本已过期（${message}）；请升级插件或在 ~/.zcode/antigravity.json 的 clientIdentity 中覆盖版本号。`;
+  }
+  if ((status === 400 || status === 403) && LOCATION_UNSUPPORTED_RE.test(String(text || message))) {
+    return friendlyLocationError(message);
   }
   if (status === 400) {
     if (/API key not valid|API_KEY_INVALID/i.test(message)) return 'Antigravity 登录已过期或凭据无效，请重新运行 /agy-login。';
@@ -237,6 +248,7 @@ export function anthropicErrorTypeForStatus(status) {
 function shouldFallbackEndpoint(status, text, headers) {
   if (status === 429) return false;
   if (status === 403) {
+    if (LOCATION_UNSUPPORTED_RE.test(String(text || ''))) return false;
     const cls = classifyErrorForCooldown(403, text, headers);
     if (cls.scope === 'account') return false;
     return true;
@@ -344,8 +356,8 @@ export async function fetchAvailableModels(token, projectId, { force = false, ac
     if (availableModelsCache.size > 32) availableModelsCache.delete(availableModelsCache.keys().next().value);
     return data;
   }).catch((error) => {
-    // 401 鉴权失败不写入短期失败缓存，避免刷新令牌后 30 秒内持续失败
-    if (error?.status !== 401 && error?.category !== 'auth_error') {
+    // 401 鉴权失败或代理连接失败不写入短期失败缓存，避免刷新令牌或切换代理后 30 秒内持续失败
+    if (error?.status !== 401 && error?.category !== 'auth_error' && error?.category !== 'proxy_error') {
       availableModelsFailures.set(key, { error, expiresAt: Date.now() + MODEL_FAILURE_TTL_MS });
       if (availableModelsFailures.size > 32) availableModelsFailures.delete(availableModelsFailures.keys().next().value);
     }
@@ -926,6 +938,9 @@ export async function streamAntigravityMessages({ body, modelId, abortSignal, di
           break endpointLoop;
         }
         if (response.status === 403) {
+          if (LOCATION_UNSUPPORTED_RE.test(lastText)) {
+            break endpointLoop;
+          }
           const cls403 = classifyErrorForCooldown(403, lastText, response.headers);
           if (cls403.scope === 'account') {
             // 账号级 403 不必回退备用端点，由循环后的统一分支记录一次冷却
@@ -1085,6 +1100,9 @@ export async function streamAntigravityGemini({ body, modelId, abortSignal, disc
           break endpointLoop;
         }
         if (response.status === 403) {
+          if (LOCATION_UNSUPPORTED_RE.test(lastText)) {
+            break endpointLoop;
+          }
           const cls403 = classifyErrorForCooldown(403, lastText, response.headers);
           if (cls403.scope === 'account') {
             // 账号级 403 不必回退备用端点，由循环后的统一分支记录一次冷却

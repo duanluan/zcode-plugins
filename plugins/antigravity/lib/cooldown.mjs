@@ -163,6 +163,10 @@ export function classifyErrorForCooldown(status, bodyText = '', headers = {}) {
     };
   }
   if (status === 403) {
+    // 地区不支持由代理节点/账号地区触发，用户切换节点即可恢复，不写入本地冷却
+    if (/User location is not supported|LOCATION_NOT_ELIGIBLE/i.test(text)) {
+      return { shouldCooldown: false };
+    }
     // 先识别明确针对单个模型/套餐档位的拒绝，避免误锁整个账号
     const modelScoped = /(?:not eligible|ineligible)\s+for\s+(?:this\s+)?model|model\b.{0,40}\b(?:not eligible|ineligible|disabled|not available|forbidden|not allowed|tier|plan)/i.test(text);
     if (modelScoped) {

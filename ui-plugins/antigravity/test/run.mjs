@@ -986,6 +986,45 @@ t('代理地址规范化与来源判断', async () => {
     if (originalHttpsProxy === undefined) delete process.env.HTTPS_PROXY;
     else process.env.HTTPS_PROXY = originalHttpsProxy;
   }
+
+  // 自动探测包含常见端口且按优先级并行返回首个可达端口
+  assert.ok(daemon.AUTO_PROXY_CANDIDATES.includes('http://127.0.0.1:7897'));
+  assert.ok(daemon.AUTO_PROXY_CANDIDATES.includes('http://127.0.0.1:10808'));
+  assert.ok(daemon.AUTO_PROXY_CANDIDATES.includes('http://127.0.0.1:6152'));
+  assert.ok(daemon.AUTO_PROXY_CANDIDATES.includes('http://127.0.0.1:1080'));
+  const net = await import('node:net');
+  const s1 = net.createServer();
+  const s2 = net.createServer();
+  await Promise.all([
+    new Promise((resolve) => s1.listen(0, '127.0.0.1', resolve)),
+    new Promise((resolve) => s2.listen(0, '127.0.0.1', resolve)),
+  ]);
+  const savedProxyEnv = {};
+  for (const k of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
+    savedProxyEnv[k] = process.env[k];
+    delete process.env[k];
+  }
+  try {
+    const p1 = s1.address().port;
+    const p2 = s2.address().port;
+    const hit = await daemon.describeAntigravityProxy({ proxy: '', proxyMode: 'auto' }, [
+      'http://127.0.0.1:1',
+      `http://127.0.0.1:${p1}`,
+      `http://127.0.0.1:${p2}`,
+    ]);
+    assert.deepEqual(hit, { url: `http://127.0.0.1:${p1}`, source: 'auto' });
+    const miss = await daemon.describeAntigravityProxy({ proxy: '', proxyMode: 'auto' }, ['http://127.0.0.1:1']);
+    assert.deepEqual(miss, { url: '', source: 'direct' });
+  } finally {
+    for (const [k, v] of Object.entries(savedProxyEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await Promise.all([
+      new Promise((resolve) => s1.close(resolve)),
+      new Promise((resolve) => s2.close(resolve)),
+    ]);
+  }
 });
 
 t('CLI proxy 设置、查看与关闭代理', () => {
@@ -2608,14 +2647,331 @@ try {
   try { process.kill(mockChild.pid, 'SIGKILL'); } catch {}
 }
 `);
+  const { VERSION: currentGatewayVersion } = await import('../lib/gateway.mjs');
   try {
     assert.equal(upgradeCheck.result.ensuredPort, upgradeCheck.result.mockPort, '新网关原地接管同端口');
     assert.notEqual(upgradeCheck.result.ensuredPid, upgradeCheck.result.mockPid);
     assert.equal(upgradeCheck.result.mockStillAlive, false, '旧版 v1.0.0 守护进程已被终止');
-    assert.equal(upgradeCheck.result.versionAfter, '1.1.0');
+    assert.equal(upgradeCheck.result.versionAfter, currentGatewayVersion);
     assert.equal(upgradeCheck.result.migratedAlias, 'legacy');
     assert.deepEqual(upgradeCheck.result.migratedModels, ['gemini-4-neon', 'claude-opus-5-5']);
   } finally { cleanupDir(upgradeCheck.dir); }
+});
+
+t2('v1.1.1 回归：内置图像模型、网关动态代理解析、代理不一致自动重启与 status/test/地区错误提示', async () => {
+  // 1. 内置图像模型 gemini-3.1-flash-image 与 gemini-nano-banana-3（非默认启用、无思考档位、支持图文输入输出）
+  const imgFlash = catalog.getModel('gemini-3.1-flash-image');
+  const nanoBanana = catalog.getModel('gemini-nano-banana-3');
+  assert.ok(imgFlash, 'gemini-3.1-flash-image 应在内置目录中');
+  assert.ok(nanoBanana, 'gemini-nano-banana-3 应在内置目录中');
+  assert.equal(configMod.DEFAULT_ENABLED_MODELS.includes('gemini-3.1-flash-image'), false);
+  assert.equal(configMod.DEFAULT_ENABLED_MODELS.includes('gemini-nano-banana-3'), false);
+  assert.equal(imgFlash.contextWindow, 65536);
+  assert.equal(imgFlash.maxTokens, 65536);
+  assert.equal(imgFlash.thinkingStyle, 'none');
+  assert.deepEqual(imgFlash.reasoningEfforts, []);
+  assert.deepEqual(imgFlash.inputModalities, ['text', 'image']);
+  assert.deepEqual(imgFlash.outputModalities, ['text', 'image']);
+  assert.equal(imgFlash.supportsPdf, false);
+  assert.equal(nanoBanana.contextWindow, 131072);
+  assert.equal(nanoBanana.maxTokens, 65536);
+  assert.equal(nanoBanana.thinkingStyle, 'none');
+  assert.deepEqual(nanoBanana.outputModalities, ['text', 'image']);
+
+  const clientMod = await import('../lib/antigravity-client.mjs');
+  const builtImg = clientMod.buildCatalogFromAvailable({
+    endpoint: 'https://daily-cloudcode-pa.googleapis.com',
+    models: {
+      'gemini-3.1-flash-image': { displayName: 'Gemini 3.1 Flash Image', supportsImages: true, maxTokens: 65536, maxOutputTokens: 65536 },
+      'gemini-nano-banana-3': { displayName: 'Nano Banana 3', supportsImages: true, maxTokens: 131072, maxOutputTokens: 65536 },
+    },
+  });
+  const builtFlash = builtImg.models.find((m) => m.id === 'gemini-3.1-flash-image');
+  const builtBanana = builtImg.models.find((m) => m.id === 'gemini-nano-banana-3');
+  assert.equal(builtFlash?.source, 'builtin');
+  assert.equal(builtFlash?.available, true);
+  assert.equal(builtBanana?.source, 'builtin');
+  assert.equal(builtBanana?.available, true);
+  assert.equal(builtImg.discoveredModels.length, 0, '内置图像模型不应再归类到上游动态发现');
+
+  const syncImg = inFakeHome(baseSyncSetup, `
+const config = { port: 18080, apiKey: 'k', providerId: 'zcode-antigravity-plugin', providerName: 'Google Antigravity', enabledModels: ['gemini-3.1-flash-image', 'gemini-nano-banana-3'] };
+const models = catalog.CLIENT_MODELS.filter((m) => config.enabledModels.includes(m.id));
+providerSync.syncZCodeProvider({ config, models });
+const modern = JSON.parse(fs.readFileSync(paths.zcodeProviderConfigPath(), 'utf8'));
+return {
+  flashRule: modern.config.modelConfigRules.providerModelRules.find((x) => x.modelId === 'gemini-3.1-flash-image'),
+  bananaRule: modern.config.modelConfigRules.providerModelRules.find((x) => x.modelId === 'gemini-nano-banana-3'),
+};
+`);
+  try {
+    assert.deepEqual(syncImg.result.flashRule.config.optionSpecs.reasoningLevel.values, ['disabled']);
+    assert.equal(syncImg.result.flashRule.config.properties.contextWindow, 65536);
+    assert.equal(syncImg.result.flashRule.config.properties.inputFormat.supportsImage, true);
+    assert.equal(syncImg.result.flashRule.config.properties.inputFormat.supportsPdf, false);
+    assert.equal(syncImg.result.bananaRule.config.properties.contextWindow, 131072);
+  } finally { cleanupDir(syncImg.dir); }
+
+  // 2. 地区不受支持报错、403 地区限制不写冷却、以及网络/超时通道提示（隔离进程避免污染并行测试环境变量）
+  const loc400 = clientMod.friendlyAntigravityError(400, JSON.stringify({
+    error: { code: 400, status: 'FAILED_PRECONDITION', message: 'User location is not supported for the API use.' },
+  }));
+  assert.match(loc400, /地区不受支持/);
+  assert.match(loc400, /daily-cloudcode-pa\.googleapis\.com/);
+  assert.match(loc400, /policies\.google\.com\/terms/);
+  assert.match(loc400, /claude-sonnet-5-5/);
+  const loc403Body = JSON.stringify({
+    error: { code: 403, status: 'PERMISSION_DENIED', message: 'Detected location: CN', details: [{ reason: 'LOCATION_NOT_ELIGIBLE' }] },
+  });
+  const loc403 = clientMod.friendlyAntigravityError(403, loc403Body);
+  assert.match(loc403, /地区不受支持/);
+  const cdMod = await import('../lib/cooldown.mjs');
+  assert.deepEqual(cdMod.classifyErrorForCooldown(403, loc403Body, {}), { shouldCooldown: false });
+
+  const envErrCheck = inFakeHome(undefined, `
+const client = await import(${JSON.stringify(LIB_URL('antigravity-client.mjs'))});
+const proxy = await import(${JSON.stringify(LIB_URL('proxy.mjs'))});
+for (const k of proxy.PROXY_ENV_KEYS) delete process.env[k];
+const directTimeout = client.classifyNetworkError(
+  Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError', code: 23 }),
+  'https://daily-cloudcode-pa.googleapis.com/test',
+);
+process.env.HTTPS_PROXY = 'http://user:secret@127.0.0.1:7890';
+const proxiedTimeout = client.classifyNetworkError(
+  Object.assign(new Error('The operation was aborted due to timeout'), { name: 'TimeoutError', code: 'ETIMEDOUT' }),
+  'https://daily-cloudcode-pa.googleapis.com/test',
+);
+for (const k of proxy.PROXY_ENV_KEYS) delete process.env[k];
+// 非法协议/端口 0/非法 URL 候选不得抛异常或挂起
+const badCandidates = await proxy.describeAntigravityProxy(
+  { proxy: '', proxyMode: 'auto' },
+  ['socks5://127.0.0.1:1080', 'http://127.0.0.1:0', 'not-a-url'],
+  { timeoutMs: 120 },
+);
+return {
+  directTimeoutMsg: directTimeout.message,
+  proxiedTimeoutMsg: proxiedTimeout.message,
+  badCandidates,
+};
+`);
+  try {
+    assert.match(envErrCheck.result.directTimeoutMsg, /当前直连/);
+    assert.doesNotMatch(envErrCheck.result.directTimeoutMsg, /，23/, '不应把 DOMException 数字错误码 23 暴露给用户');
+    assert.match(envErrCheck.result.proxiedTimeoutMsg, /经代理 http:\/\/\*\*\*:\*\*\*@127\.0\.0\.1:7890，ETIMEDOUT/);
+    assert.doesNotMatch(envErrCheck.result.proxiedTimeoutMsg, /secret/);
+    assert.deepEqual(envErrCheck.result.badCandidates, { url: '', source: 'direct' });
+  } finally { cleanupDir(envErrCheck.dir); }
+
+  // 3. 网关动态代理解析：先直连启动 → 后续本地代理上线自动感知 → 探测中改写配置不被陈旧探测覆盖 → 改写 proxyMode=direct 切回直连
+  const dynProxyCheck = inFakeHome((home) => {
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity.json'), JSON.stringify({
+      port: 0,
+      apiKey: 'dyn-key',
+      proxy: '',
+      proxyMode: 'auto',
+    }));
+  }, `
+const net = await import('node:net');
+// 先抢占一个空闲端口再立刻关闭，确保初始未监听
+const probeSock = net.createServer();
+await new Promise((resolve) => probeSock.listen(0, '127.0.0.1', resolve));
+const candidatePort = probeSock.address().port;
+await new Promise((resolve) => probeSock.close(resolve));
+const candidateUrl = 'http://127.0.0.1:' + candidatePort;
+
+const gw = gatewayMod.createGateway({
+  config: configMod.loadPluginConfig(),
+  reloadFromDisk: true,
+  dynamicProxy: true,
+  proxyCandidates: [candidateUrl],
+  inheritedProxy: '',
+});
+const before = await gw.syncProxy({ force: true });
+const envBefore = process.env.HTTPS_PROXY || '';
+
+const lateProxy = net.createServer();
+await new Promise((resolve) => lateProxy.listen(candidatePort, '127.0.0.1', resolve));
+let afterOpen;
+let envAfterOpen;
+let afterRace;
+let envAfterRace;
+let afterDisabled;
+let envAfterDisabled;
+try {
+  afterOpen = await gw.syncProxy({ force: true });
+  envAfterOpen = process.env.HTTPS_PROXY || '';
+  // 探测进行中时修改磁盘为固定代理，验证探测返回后不会反向覆盖新配置
+  const inFlight = gw.syncProxy({ force: true });
+  configMod.updatePluginConfig({ proxy: 'http://127.0.0.1:7897', proxyMode: 'auto' });
+  afterRace = await inFlight;
+  envAfterRace = process.env.HTTPS_PROXY || '';
+  configMod.updatePluginConfig({ proxy: '', proxyMode: 'direct' });
+  afterDisabled = await gw.syncProxy();
+  envAfterDisabled = process.env.HTTPS_PROXY || '';
+} finally {
+  await new Promise((resolve) => lateProxy.close(resolve));
+  gw.close();
+}
+return { candidateUrl, before, envBefore, afterOpen, envAfterOpen, afterRace, envAfterRace, afterDisabled, envAfterDisabled };
+`);
+  try {
+    assert.deepEqual(dynProxyCheck.result.before, { url: '', source: 'direct' });
+    assert.equal(dynProxyCheck.result.envBefore, '');
+    assert.deepEqual(dynProxyCheck.result.afterOpen, { url: dynProxyCheck.result.candidateUrl, source: 'auto' });
+    assert.equal(dynProxyCheck.result.envAfterOpen, dynProxyCheck.result.candidateUrl);
+    assert.deepEqual(dynProxyCheck.result.afterRace, { url: 'http://127.0.0.1:7897', source: 'config' });
+    assert.equal(dynProxyCheck.result.envAfterRace, 'http://127.0.0.1:7897');
+    assert.deepEqual(dynProxyCheck.result.afterDisabled, { url: '', source: 'disabled' });
+    assert.equal(dynProxyCheck.result.envAfterDisabled, '');
+  } finally { cleanupDir(dynProxyCheck.dir); }
+
+  // 4. 运行中网关代理与配置不一致：status 显式告警、登录进行中不误杀、老网关自动重启、新版动态网关优先原地刷新不杀进程，且 test 失败带模型 id
+  const { VERSION: currentGatewayVersion } = await import('../lib/gateway.mjs');
+  const staleProxyCheck = inFakeHome((home) => {
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity.json'), JSON.stringify({
+      port: 49230,
+      apiKey: 'stale-proxy-key',
+      providerId: 'zcode-antigravity-plugin',
+      providerName: 'Google Antigravity',
+      enabledModels: ['gemini-helium'],
+      proxy: 'http://127.0.0.1:7897',
+      proxyMode: 'auto',
+    }));
+    fs.writeFileSync(path.join(home, '.zcode', 'antigravity-accounts.json'), JSON.stringify({
+      schemaVersion: 1,
+      active: 'alice',
+      accounts: {
+        alice: { alias: 'alice', email: 'alice@test.com', projectId: 'p1', refresh: 'r1', access: 'a1', expires: Date.now() + 3600000, enabledModels: ['gemini-helium'] },
+      },
+    }));
+  }, `
+const { spawn, execFileSync } = await import('node:child_process');
+const daemon = await import(${JSON.stringify(LIB_URL('daemon.mjs'))});
+const cliPath = ${JSON.stringify(path.join(HERE, '..', 'lib', 'cli.mjs'))};
+const mockCode = \`
+import http from 'node:http';
+import { createHmac } from 'node:crypto';
+let loginStatus = 'pending';
+const server = http.createServer((req, res) => {
+  const u = new URL(req.url || '/', 'http://127.0.0.1');
+  if (u.pathname === '/health') {
+    const ch = u.searchParams.get('challenge') || '';
+    const body = { ok: true, service: 'zcode-antigravity-gateway', version: ${JSON.stringify(currentGatewayVersion)}, pid: process.pid, port: server.address().port };
+    if (ch) body.proof = createHmac('sha256', 'stale-proxy-key').update(ch).digest('hex');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+    return;
+  }
+  if (u.pathname === '/admin/status') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      ok: true,
+      login: { status: loginStatus },
+      gateway: { pid: process.pid, port: server.address().port, version: ${JSON.stringify(currentGatewayVersion)}, proxy: { active: false, url: '', dynamic: false } },
+    }));
+    return;
+  }
+  if (u.pathname === '/admin/models') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, models: [{ id: 'gemini-helium', enabled: true, available: true }], enabledModels: ['gemini-helium'] }));
+    return;
+  }
+  if (u.pathname === '/__set_idle') {
+    loginStatus = 'idle';
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
+  if (u.pathname.includes(':generateContent')) {
+    res.writeHead(400, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: { code: 400, message: 'User location is not supported for the API use.', status: 'INVALID_ARGUMENT' } }));
+    return;
+  }
+  res.writeHead(404); res.end();
+});
+server.listen(0, '127.0.0.1', () => console.log('READY:' + server.address().port));
+\`;
+const mockChild = spawn(process.execPath, ['--input-type=module', '-e', mockCode], { stdio: ['ignore', 'pipe', 'pipe'] });
+const mockPort = await new Promise((resolve, reject) => {
+  let buf = '';
+  const timer = setTimeout(() => reject(new Error('mock timeout')), 5000);
+  mockChild.stdout.on('data', (chunk) => {
+    buf += chunk.toString('utf8');
+    const m = buf.match(/READY:(\\d+)/);
+    if (m) { clearTimeout(timer); resolve(Number(m[1])); }
+  });
+  mockChild.once('exit', (code) => { clearTimeout(timer); reject(new Error('mock exited ' + code)); });
+});
+try {
+  configMod.updatePluginConfig({ port: mockPort });
+  paths.writeJsonAtomic(paths.statePath(), { pid: mockChild.pid, port: mockPort, startedAt: new Date().toISOString(), version: ${JSON.stringify(currentGatewayVersion)} }, 0o600);
+
+  // status 文本与 json 都能准确报告网关代理不一致
+  const statusText = execFileSync(process.execPath, [cliPath, 'status', '--no-quota'], { env: process.env, encoding: 'utf8', timeout: 15000 });
+  const statusJson = JSON.parse(execFileSync(process.execPath, [cliPath, 'status', '--no-quota', '--json'], { env: process.env, encoding: 'utf8', timeout: 15000 }));
+
+  // test 失败时必须标明测试的模型 id（此处 login.status=pending，mock 不会被重启）
+  let testErr = '';
+  try {
+    execFileSync(process.execPath, [cliPath, 'test'], { env: process.env, encoding: 'utf8', timeout: 15000 });
+  } catch (e) {
+    testErr = String(e.stderr || e.message);
+  }
+
+  // 登录进行中时 ensureGateway 不得杀掉正在等回调的网关
+  const duringLogin = await daemon.ensureGateway({ createConfig: true });
+
+  // 登录结束后 ensureGateway 检测到老网关（dynamic=false）代理不一致，自动原地重启并生效配置里的代理
+  await daemon.localRequest(mockPort, '/__set_idle', { apiKey: 'stale-proxy-key' });
+  const afterIdle = await daemon.ensureGateway({ createConfig: true });
+  const afterStatus = await daemon.localRequest(afterIdle.port, '/admin/status', { apiKey: 'stale-proxy-key', timeoutMs: 4000 });
+
+  // 对已支持动态代理的新版网关修改磁盘代理配置，ensureGateway 应通过 /admin/proxy/refresh 原地刷新而不重启进程
+  configMod.updatePluginConfig({ proxy: 'http://127.0.0.1:7890', proxyMode: 'auto' });
+  const afterInPlace = await daemon.ensureGateway({ createConfig: true });
+  const inPlaceStatus = await daemon.localRequest(afterInPlace.port, '/admin/status', { apiKey: 'stale-proxy-key', timeoutMs: 4000 });
+
+  let mockStillAlive = true;
+  try { process.kill(mockChild.pid, 0); } catch { mockStillAlive = false; }
+  return {
+    mockPid: mockChild.pid,
+    mockPort,
+    statusText,
+    statusJson,
+    testErr,
+    duringLoginPid: duringLogin.pid,
+    duringLoginReused: duringLogin.reused,
+    afterIdlePid: afterIdle.pid,
+    afterIdlePort: afterIdle.port,
+    afterIdleReused: afterIdle.reused,
+    afterProxy: afterStatus.body?.gateway?.proxy,
+    afterInPlacePid: afterInPlace.pid,
+    afterInPlaceReused: afterInPlace.reused,
+    inPlaceProxy: inPlaceStatus.body?.gateway?.proxy,
+    mockStillAlive,
+  };
+} finally {
+  try { await daemon.stopGateway(); } catch {}
+  try { process.kill(mockChild.pid, 'SIGKILL'); } catch {}
+}
+`);
+  try {
+    assert.match(staleProxyCheck.result.statusText, /运行中网关生效代理（直连）与当前配置\/探测（http:\/\/127\.0\.0\.1:7897）不一致/);
+    assert.equal(staleProxyCheck.result.statusJson.proxy.mismatch, true);
+    assert.equal(staleProxyCheck.result.statusJson.proxy.gatewayUrl, '');
+    assert.match(staleProxyCheck.result.testErr, /测试模型 gemini-helium 失败：/);
+    assert.equal(staleProxyCheck.result.duringLoginReused, true, '登录回调进行中不得重启网关');
+    assert.equal(staleProxyCheck.result.duringLoginPid, staleProxyCheck.result.mockPid);
+    assert.equal(staleProxyCheck.result.afterIdleReused, false, '非动态老网关代理不一致时应自动重启');
+    assert.equal(staleProxyCheck.result.afterIdlePort, staleProxyCheck.result.mockPort, '新网关原地接管同端口');
+    assert.notEqual(staleProxyCheck.result.afterIdlePid, staleProxyCheck.result.mockPid);
+    assert.equal(staleProxyCheck.result.mockStillAlive, false, '旧直连守护进程已被终止');
+    assert.equal(staleProxyCheck.result.afterProxy?.url, 'http://127.0.0.1:7897');
+    assert.equal(staleProxyCheck.result.afterProxy?.dynamic, true);
+    assert.equal(staleProxyCheck.result.afterInPlaceReused, true, '新版动态代理网关应原地刷新而非重启进程');
+    assert.equal(staleProxyCheck.result.afterInPlacePid, staleProxyCheck.result.afterIdlePid);
+    assert.equal(staleProxyCheck.result.inPlaceProxy?.url, 'http://127.0.0.1:7890');
+  } finally { cleanupDir(staleProxyCheck.dir); }
 });
 
 for (const pending of extraTests) await pending;

@@ -76,6 +76,12 @@ import {
   sanitizeConfigForDisplay,
 } from './config.mjs';
 import {
+  AUTO_PROXY_CANDIDATES,
+  applyProxyToEnv,
+  describeAntigravityProxy,
+  envProxyUrl,
+} from './proxy.mjs';
+import {
   formatLogLine,
   statePath,
   writeJsonAtomic,
@@ -84,10 +90,12 @@ import {
   safeJsonParse,
 } from './paths.mjs';
 
-export const VERSION = '1.1.0';
+export const VERSION = '1.1.1';
 const MAX_BODY_BYTES = 128 * 1024 * 1024;
 const LOGIN_TIMEOUT_MS = 30 * 60 * 1000;
 const CATALOG_CACHE_TTL_MS = 30 * 60 * 1000;
+const AUTO_PROXY_HIT_TTL_MS = 30 * 1000;
+const AUTO_PROXY_DIRECT_TTL_MS = 3 * 1000;
 
 function logInfo(category, message, extraSecrets = []) {
   console.log(formatLogLine('INFO', category, message, extraSecrets));
@@ -98,11 +106,17 @@ function logError(category, message, extraSecrets = []) {
 }
 
 function currentDaemonProxySummary() {
-  for (const key of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
-    const normalized = normalizeProxyUrl(process.env[key]);
-    if (normalized) return { active: true, url: maskProxyUrl(normalized) };
-  }
+  const normalized = envProxyUrl(process.env);
+  if (normalized) return { active: true, url: maskProxyUrl(normalized) };
   return { active: false, url: '' };
+}
+
+function resolveInheritedEnvProxy(inheritedProxy) {
+  if (inheritedProxy !== undefined) return normalizeProxyUrl(inheritedProxy);
+  if (process.env.ANTIGRAVITY_GATEWAY_CHILD === '1') {
+    return normalizeProxyUrl(process.env.ANTIGRAVITY_INHERITED_PROXY);
+  }
+  return envProxyUrl(process.env);
 }
 
 function sendJson(res, status, body, headers = {}) {
@@ -329,12 +343,24 @@ export function healthProof(apiKey, challenge) {
   return createHmac('sha256', String(apiKey || '')).update(String(challenge || '')).digest('hex');
 }
 
-export function createGateway({ config: initialConfig, reloadFromDisk = false }) {
+export function createGateway({ config: initialConfig, reloadFromDisk = false, dynamicProxy = false, proxyCandidates, inheritedProxy }) {
   let config = initialConfig;
   let loginFlow = null;
   let loginStartPromise = null;
   let loginStartAlias = null;
   const cachedCatalogByAlias = new Map();
+  const effectiveCandidates = Array.isArray(proxyCandidates) ? proxyCandidates : AUTO_PROXY_CANDIDATES;
+  const inheritedEnvProxy = resolveInheritedEnvProxy(inheritedProxy);
+  const initialEnvProxy = envProxyUrl(process.env);
+  const initialConfigKey = `${initialConfig?.proxy || ''}|${initialConfig?.proxyMode || 'auto'}`;
+  const isDaemonChildWithProxy = process.env.ANTIGRAVITY_GATEWAY_CHILD === '1' && Boolean(initialEnvProxy);
+  const proxyState = {
+    url: initialEnvProxy,
+    source: process.env.ANTIGRAVITY_PROXY_SOURCE || (initialEnvProxy ? 'env' : 'direct'),
+    checkedAt: isDaemonChildWithProxy ? Date.now() : 0,
+    configKey: isDaemonChildWithProxy ? initialConfigKey : '',
+    inFlight: null,
+  };
 
   function currentSecrets() {
     return [config?.apiKey, config?.oauthClient?.clientSecret].filter((v) => typeof v === 'string' && v.length >= 6);
@@ -361,6 +387,70 @@ export function createGateway({ config: initialConfig, reloadFromDisk = false })
       }
     } catch { /* 磁盘配置异常时保留当前内存配置 */ }
     return config;
+  }
+
+  // 动态同步运行中网关的代理配置：先开 ZCode 后开代理、手动改配置或代理端口切换时无需手动重启网关。
+  async function syncGatewayProxy({ force = false } = {}) {
+    if (!dynamicProxy) return { url: envProxyUrl(process.env), source: 'static' };
+    const cfg = refreshConfigFromDisk();
+    const configKey = `${cfg?.proxy || ''}|${cfg?.proxyMode || 'auto'}`;
+    const envObj = inheritedEnvProxy ? { HTTPS_PROXY: inheritedEnvProxy } : {};
+    const applyResolved = (info, keyForState = configKey) => {
+      const prevUrl = envProxyUrl(process.env);
+      const nextUrl = applyProxyToEnv(process.env, info.url);
+      if (nextUrl !== prevUrl) {
+        clearClientCaches();
+        gwLogInfo('proxy', `gateway proxy switched: ${maskProxyUrl(prevUrl) || 'direct'} -> ${maskProxyUrl(nextUrl) || 'direct'} (${info.source})`);
+      }
+      proxyState.url = nextUrl;
+      proxyState.source = info.source;
+      proxyState.configKey = keyForState;
+      proxyState.checkedAt = Date.now();
+      return { url: nextUrl, source: info.source };
+    };
+    if (cfg?.proxy) return applyResolved({ url: cfg.proxy, source: 'config' });
+    if (cfg?.proxyMode === 'direct') return applyResolved({ url: '', source: 'disabled' });
+    if (inheritedEnvProxy) return applyResolved({ url: inheritedEnvProxy, source: 'env' });
+
+    const now = Date.now();
+    if (!force && proxyState.configKey === configKey && proxyState.checkedAt > 0) {
+      const ttl = proxyState.url ? AUTO_PROXY_HIT_TTL_MS : AUTO_PROXY_DIRECT_TTL_MS;
+      if (now - proxyState.checkedAt < ttl) {
+        return { url: proxyState.url, source: proxyState.source };
+      }
+    }
+    if (proxyState.inFlight) return proxyState.inFlight;
+    const task = (async () => {
+      const info = await describeAntigravityProxy(cfg, effectiveCandidates, { env: envObj });
+      // 探测耗时期间若磁盘配置已变（如改为固定代理或关闭代理），以最新配置为准，避免旧探测结果反向覆盖。
+      const latestCfg = refreshConfigFromDisk();
+      const latestKey = `${latestCfg?.proxy || ''}|${latestCfg?.proxyMode || 'auto'}`;
+      if (latestKey !== configKey) {
+        if (latestCfg?.proxy) return applyResolved({ url: latestCfg.proxy, source: 'config' }, latestKey);
+        if (latestCfg?.proxyMode === 'direct') return applyResolved({ url: '', source: 'disabled' }, latestKey);
+      }
+      return applyResolved(info, latestKey);
+    })().finally(() => {
+      if (proxyState.inFlight === task) proxyState.inFlight = null;
+    });
+    proxyState.inFlight = task;
+    return task;
+  }
+
+  async function withDynamicProxyRetry(fn, abortSignal) {
+    if (!dynamicProxy) return fn();
+    const before = await syncGatewayProxy();
+    try {
+      return await fn();
+    } catch (error) {
+      const retryable = error?.category === 'proxy_error'
+        || error?.category === 'timeout'
+        || error?.category === 'network_error';
+      if (!retryable || abortSignal?.aborted) throw error;
+      const after = await syncGatewayProxy({ force: true });
+      if (after.url === before.url) throw error;
+      return fn();
+    }
   }
 
   function syncMemoryConfigAfterAccountChange() {
@@ -563,6 +653,11 @@ export function createGateway({ config: initialConfig, reloadFromDisk = false })
       }
       flow.exchanging = true;
       try {
+        // 用户可能在浏览器授权期间才打开代理，换 token 前强制刷新一次当前生效代理
+        await syncGatewayProxy({ force: true });
+        if (loginFlow !== flow || flow.status !== 'pending') {
+          throw new Error('登录已取消');
+        }
         const credentials = await exchangeAuthorizationCode({
           code,
           verifier: flow.verifier,
@@ -681,7 +776,10 @@ export function createGateway({ config: initialConfig, reloadFromDisk = false })
       const extraModels = resolvedModel.source === 'discovered' && !discovered.some((m) => m.id === resolvedModel.id)
         ? [...discovered, resolvedModel]
         : discovered;
-      upstream = await streamAntigravityGemini({ body, modelId, abortSignal: abort.signal, discoveredModels: extraModels });
+      upstream = await withDynamicProxyRetry(
+        () => streamAntigravityGemini({ body, modelId, abortSignal: abort.signal, discoveredModels: extraModels }),
+        abort.signal,
+      );
     } catch (error) {
       const status = error instanceof AuthError ? (error.status || 401)
         : error instanceof AntigravityHttpError ? (error.status >= 400 && error.status <= 599 ? error.status : 502)
@@ -814,8 +912,17 @@ export function createGateway({ config: initialConfig, reloadFromDisk = false })
           pid: process.pid,
           port: cfg.port,
           version: VERSION,
-          proxy: currentDaemonProxySummary(),
+          proxy: { ...currentDaemonProxySummary(), dynamic: Boolean(dynamicProxy) },
         },
+      });
+      return;
+    }
+    if (pathname === '/admin/proxy/refresh' && req.method === 'POST') {
+      const resolved = await syncGatewayProxy({ force: true });
+      sendJson(res, 200, {
+        ok: true,
+        source: resolved.source,
+        proxy: { ...currentDaemonProxySummary(), dynamic: Boolean(dynamicProxy) },
       });
       return;
     }
@@ -841,6 +948,7 @@ export function createGateway({ config: initialConfig, reloadFromDisk = false })
         }
       }
       try {
+        await syncGatewayProxy({ force: true });
         const info = await startLoginFlow({ accountAlias: validatedAlias });
         sendJson(res, 200, { ok: true, ...info });
       } catch (error) {
@@ -1008,7 +1116,7 @@ export function createGateway({ config: initialConfig, reloadFromDisk = false })
     if (pathname === '/admin/quota' && req.method === 'GET') {
       try {
         const force = url.searchParams.get('force') === '1';
-        const quota = await fetchAccountQuota({ force });
+        const quota = await withDynamicProxyRetry(() => fetchAccountQuota({ force }));
         if (quota.accountAlias && Array.isArray(quota.catalogModels) && quota.catalogModels.length) {
           const entry = {
             catalogModels: quota.catalogModels,
@@ -1038,10 +1146,13 @@ export function createGateway({ config: initialConfig, reloadFromDisk = false })
       const hydrateCatalogFromUpstream = async (forceRefresh = false) => {
         if (!readCredentials()) return null;
         try {
-          const context = await ensureAccessContext({ accountAlias: alias || undefined });
-          const catalog = await fetchCatalog(context.token, context.projectId, {
-            force: forceRefresh,
-            accountAlias: context.accountAlias,
+          const { context, catalog } = await withDynamicProxyRetry(async () => {
+            const ctx = await ensureAccessContext({ accountAlias: alias || undefined });
+            const cat = await fetchCatalog(ctx.token, ctx.projectId, {
+              force: forceRefresh,
+              accountAlias: ctx.accountAlias,
+            });
+            return { context: ctx, catalog: cat };
           });
           const entry = {
             catalogModels: catalog.models,
@@ -1167,7 +1278,10 @@ export function createGateway({ config: initialConfig, reloadFromDisk = false })
       const extraModels = resolvedModel.source === 'discovered' && !discovered.some((m) => m.id === resolvedModel.id)
         ? [...discovered, resolvedModel]
         : discovered;
-      upstream = await streamAntigravityMessages({ body, modelId, abortSignal: abort.signal, discoveredModels: extraModels });
+      upstream = await withDynamicProxyRetry(
+        () => streamAntigravityMessages({ body, modelId, abortSignal: abort.signal, discoveredModels: extraModels }),
+        abort.signal,
+      );
     } catch (error) {
       const status = error instanceof AuthError ? (error.status || 401)
         : error instanceof AntigravityHttpError ? (error.status >= 400 && error.status <= 599 ? error.status : 502)
@@ -1366,6 +1480,7 @@ export function createGateway({ config: initialConfig, reloadFromDisk = false })
     handler,
     getConfig: () => refreshConfigFromDisk(),
     getLoginFlow: () => loginFlow,
+    syncProxy: syncGatewayProxy,
     close: () => closeCurrentLogin({ reset: true }),
   };
 }
@@ -1374,7 +1489,7 @@ export async function runGateway({ port } = {}) {
   const config = loadPluginConfig() || ensurePluginConfig();
   if (!config.apiKey) throw new Error('插件配置缺少 apiKey');
   const listenPort = Number(port) || config.port;
-  const gateway = createGateway({ config: { ...config, port: listenPort }, reloadFromDisk: true });
+  const gateway = createGateway({ config: { ...config, port: listenPort }, reloadFromDisk: true, dynamicProxy: true });
   const server = http.createServer(gateway.handler);
   await new Promise((resolve, reject) => {
     const onError = (error) => { server.off('listening', onListening); reject(error); };

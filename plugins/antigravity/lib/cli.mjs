@@ -248,16 +248,21 @@ async function cmdStatus(flags) {
   let quota;
   let quotaError;
   if (active && gw.running && !flags['no-quota']) {
-    const wasOutdated = Boolean(gw.health?.version && gw.health.version !== VERSION);
     try {
       quota = await adminRequest('/admin/quota', { timeoutMs: 15000 });
     } catch (error) {
       quotaError = error.message;
     }
-    if (wasOutdated) {
-      gw = await gatewayStatus();
-    }
+    // quota 期间可能触发旧版网关升级或代理不一致自动重启，统一回读最新网关状态
+    gw = await gatewayStatus();
   }
+  let daemonProxy = null;
+  if (gw.running && config?.apiKey) {
+    const rawAdmin = await localRequest(gw.port, '/admin/status', { apiKey: config.apiKey, timeoutMs: 4000 }).catch(() => null);
+    daemonProxy = rawAdmin?.status === 200 ? (rawAdmin.body?.gateway?.proxy || null) : null;
+  }
+  const expectedProxyMasked = maskProxyUrl(proxyInfo.url);
+  const proxyMismatch = Boolean(daemonProxy && String(daemonProxy.url || '') !== expectedProxyMasked);
   if (flags.json) {
     console.log(JSON.stringify({
       config: config ? sanitizeConfigForDisplay({ ...config, enabledModels }) : null,
@@ -280,11 +285,12 @@ async function cmdStatus(flags) {
       oauth,
       clientIdentity: identity,
       cooldown,
-      gateway: gw,
+      gateway: daemonProxy ? { ...gw, proxy: daemonProxy } : gw,
       proxy: {
         configured: Boolean(config?.proxy),
         source: proxyInfo.source,
-        url: maskProxyUrl(proxyInfo.url),
+        url: expectedProxyMasked,
+        ...(daemonProxy ? { gatewayUrl: daemonProxy.url || '', mismatch: proxyMismatch } : {}),
       },
       provider,
       quota: quota?.quota || null,
@@ -302,6 +308,10 @@ async function cmdStatus(flags) {
     console.log(`  OAuth 来源：${oauthLabel}；客户端标识来源：${SOURCE_LABELS[identity.source] || identity.source}`);
   }
   console.log(`- 代理：${formatProxySummary(proxyInfo)}`);
+  if (proxyMismatch) {
+    const hint = daemonProxy.dynamic ? '（下次请求会自动刷新，也可运行 /agy restart 立即重载）' : '，请运行 /agy restart 重载';
+    console.log(`  注意：运行中网关生效代理（${daemonProxy.url || '直连'}）与当前配置/探测（${expectedProxyMasked || '直连'}）不一致${hint}。`);
+  }
   console.log(`- 激活账号：${active ? `${active.alias}（${active.email || '未知邮箱'}，项目 ${active.projectId || '未知'}）` : '未登录'}${accounts.length > 1 ? `（共 ${accounts.length} 个档案，/agy-account list 查看）` : ''}`);
   console.log(`- 本地网关：${gw.running ? `运行中（http://127.0.0.1:${gw.port}，pid ${gw.pid}，v${gw.health?.version || '未知'}）` : '未运行'}`);
   console.log(`- ZCode 供应商配置：${provider.configured ? `已写入（${provider.baseURL || '无地址'}，${provider.modelCount} 个模型）` : '未写入'}`);
@@ -777,20 +787,28 @@ async function cmdTest(positional, flags = {}) {
   }
 
   const started = Date.now();
+  const callTestGenerate = async (body) => {
+    try {
+      return await adminRequest(`/v1beta/models/${encodeURIComponent(modelId)}:generateContent`, {
+        method: 'POST',
+        body,
+        timeoutMs: 60000,
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : String(error);
+      throw new Error(`测试模型 ${modelId} 失败：${msg}`);
+    }
+  };
   if (!flags.tools) {
-    const res = await adminRequest(`/v1beta/models/${encodeURIComponent(modelId)}:generateContent`, {
-      method: 'POST',
-      body: {
-        contents: [{ role: 'user', parts: [{ text: '只回复 OK 两个字母。' }] }],
-        generationConfig,
-      },
-      timeoutMs: 60000,
+    const res = await callTestGenerate({
+      contents: [{ role: 'user', parts: [{ text: '只回复 OK 两个字母。' }] }],
+      generationConfig,
     });
     const parts = res?.candidates?.[0]?.content?.parts || [];
     const texts = parts.filter((p) => typeof p.text === 'string' && !p.thought).map((p) => p.text).join('').trim();
     const tools = parts.map((p) => p.functionCall?.name).filter(Boolean);
     if (/This version of Antigravity is no longer supported/i.test(texts)) {
-      throw new Error(`Antigravity 返回了版本不受支持的提示：${texts.slice(0, 300)}`);
+      throw new Error(`测试模型 ${modelId} 失败：Antigravity 返回了版本不受支持的提示：${texts.slice(0, 300)}`);
     }
     console.log(`模型 ${modelId} 调用成功（${Date.now() - started}ms，finishReason=${res?.candidates?.[0]?.finishReason || '未知'}）`);
     if (texts) console.log(`回复：${texts.slice(0, 300)}`);
@@ -825,24 +843,20 @@ async function cmdTest(positional, flags = {}) {
   const turn1ToolConfig = isClaude
     ? { functionCallingConfig: { mode: 'VALIDATED' } }
     : { functionCallingConfig: { mode: 'ANY', allowedFunctionNames: ['echo_probe'] } };
-  const turn1 = await adminRequest(`/v1beta/models/${encodeURIComponent(modelId)}:generateContent`, {
-    method: 'POST',
-    body: {
-      contents: firstTurnContents,
-      tools: toolsDef,
-      toolConfig: turn1ToolConfig,
-      generationConfig,
-    },
-    timeoutMs: 60000,
+  const turn1 = await callTestGenerate({
+    contents: firstTurnContents,
+    tools: toolsDef,
+    toolConfig: turn1ToolConfig,
+    generationConfig,
   });
   const turn1Parts = turn1?.candidates?.[0]?.content?.parts || [];
   const turn1Texts = turn1Parts.filter((p) => typeof p.text === 'string' && !p.thought).map((p) => p.text).join('').trim();
   if (/This version of Antigravity is no longer supported/i.test(turn1Texts)) {
-    throw new Error(`Antigravity 返回了版本不受支持的提示：${turn1Texts.slice(0, 300)}`);
+    throw new Error(`测试模型 ${modelId} 失败：Antigravity 返回了版本不受支持的提示：${turn1Texts.slice(0, 300)}`);
   }
   const fcParts = turn1Parts.filter((p) => isRecord(p?.functionCall));
   if (!fcParts.length) {
-    throw new Error(`工具回环第 1 轮未返回 functionCall（finishReason=${turn1?.candidates?.[0]?.finishReason || '未知'}）`);
+    throw new Error(`测试模型 ${modelId} 失败：工具回环第 1 轮未返回 functionCall（finishReason=${turn1?.candidates?.[0]?.finishReason || '未知'}）`);
   }
   const responseParts = fcParts.map((part) => {
     const fc = part.functionCall;
@@ -869,19 +883,15 @@ async function cmdTest(positional, flags = {}) {
   const turn2GenConfig = (isClaude && !hasSignedClaudeThought)
     ? { maxOutputTokens: generationConfig.maxOutputTokens }
     : generationConfig;
-  const turn2 = await adminRequest(`/v1beta/models/${encodeURIComponent(modelId)}:generateContent`, {
-    method: 'POST',
-    body: {
-      contents: secondTurnContents,
-      tools: toolsDef,
-      generationConfig: turn2GenConfig,
-    },
-    timeoutMs: 60000,
+  const turn2 = await callTestGenerate({
+    contents: secondTurnContents,
+    tools: toolsDef,
+    generationConfig: turn2GenConfig,
   });
   const turn2Parts = turn2?.candidates?.[0]?.content?.parts || [];
   const texts = turn2Parts.filter((p) => typeof p.text === 'string' && !p.thought).map((p) => p.text).join('').trim();
   if (/This version of Antigravity is no longer supported/i.test(texts)) {
-    throw new Error(`Antigravity 返回了版本不受支持的提示：${texts.slice(0, 300)}`);
+    throw new Error(`测试模型 ${modelId} 失败：Antigravity 返回了版本不受支持的提示：${texts.slice(0, 300)}`);
   }
   const calledNames = fcParts.map((p) => p.functionCall.name).filter(Boolean).join('、');
   console.log(`模型 ${modelId} 工具调用两轮回环成功（${Date.now() - started}ms，调用=${calledNames}，finishReason=${turn2?.candidates?.[0]?.finishReason || '未知'}）`);

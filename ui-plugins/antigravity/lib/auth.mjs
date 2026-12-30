@@ -94,7 +94,24 @@ function wrapOAuthNetworkError(error, targetUrl) {
       502,
     );
   }
-  return new AuthError(`Google OAuth 网络请求失败：${raw}`, 'AUTH_NETWORK_ERROR', 'network_error', 502);
+  const isTimeout = error?.name === 'TimeoutError' || code === 'ETIMEDOUT' || /超时/.test(raw);
+  const category = isTimeout ? 'timeout' : 'network_error';
+  const status = isTimeout ? 504 : 502;
+  if (activeProxy) {
+    const label = maskProxyUrl(activeProxy.toString());
+    return new AuthError(
+      `Google OAuth 网络请求失败（经代理 ${label}）：${raw}；请检查代理节点是否能访问 Google，或运行 /agy-proxy 调整`,
+      'AUTH_NETWORK_ERROR',
+      category,
+      status,
+    );
+  }
+  return new AuthError(
+    `Google OAuth 网络请求失败（当前直连）：${raw}；若访问 Google 需要代理，请确认本机代理已启动后运行 /agy-proxy <地址> 或 /agy restart`,
+    'AUTH_NETWORK_ERROR',
+    category,
+    status,
+  );
 }
 
 export function base64Url(buffer) {
@@ -361,6 +378,7 @@ export async function refreshToken(credentials) {
       headers: goClientHeaders({ 'Content-Type': 'application/x-www-form-urlencoded' }),
       body: form.toString(),
       signal: AbortSignal.timeout(30000),
+      timeoutMs: 30000,
     });
   } catch (error) {
     throw wrapOAuthNetworkError(error, TOKEN_URL);
@@ -438,6 +456,7 @@ export async function exchangeAuthorizationCode({ code, verifier, redirectUri, c
       headers: goClientHeaders({ 'Content-Type': 'application/x-www-form-urlencoded' }),
       body: form.toString(),
       signal: AbortSignal.timeout(30000),
+      timeoutMs: 30000,
     });
   } catch (error) {
     throw wrapOAuthNetworkError(error, TOKEN_URL);

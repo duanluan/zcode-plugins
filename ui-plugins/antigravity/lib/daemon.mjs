@@ -11,9 +11,17 @@ import { VERSION, healthProof } from './gateway.mjs';
 import {
   loadPluginConfig,
   ensurePluginConfig,
-  normalizeProxyUrl,
+  maskProxyUrl,
   updatePluginConfig,
 } from './config.mjs';
+import {
+  AUTO_PROXY_CANDIDATES,
+  applyProxyToEnv,
+  describeAntigravityProxy,
+  envProxyUrl,
+  probeProxyConnectivity,
+  resolveAntigravityProxy,
+} from './proxy.mjs';
 import {
   logPath,
   lockDir,
@@ -23,6 +31,13 @@ import {
 } from './paths.mjs';
 import { hasAnyAccount } from './accounts.mjs';
 import { updateManagedBaseURLIfNeeded } from './provider-sync.mjs';
+
+export {
+  AUTO_PROXY_CANDIDATES,
+  describeAntigravityProxy,
+  probeProxyConnectivity,
+  resolveAntigravityProxy,
+};
 
 const CLI_PATH = fileURLToPath(new URL('./cli.mjs', import.meta.url));
 const GATEWAY_SERVICE = 'zcode-antigravity-gateway';
@@ -142,64 +157,6 @@ function isPortOccupied(port, timeoutMs = 350) {
   });
 }
 
-function envProxyUrl() {
-  for (const key of ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy']) {
-    const value = normalizeProxyUrl(process.env[key]);
-    if (value) return value;
-  }
-  return '';
-}
-
-function canConnectPort(host, port, timeoutMs = 350) {
-  return new Promise((resolve) => {
-    const socket = net.connect({ port, host });
-    let done = false;
-    const finish = (ok) => {
-      if (done) return;
-      done = true;
-      try { socket.destroy(); } catch { /* ignore */ }
-      resolve(ok);
-    };
-    socket.setTimeout(timeoutMs, () => finish(false));
-    socket.once('connect', () => finish(true));
-    socket.once('error', () => finish(false));
-  });
-}
-
-export async function probeProxyConnectivity(proxyUrl, timeoutMs = 1500) {
-  if (!proxyUrl) return { ok: true, skipped: true };
-  try {
-    const parsed = new URL(proxyUrl);
-    const host = parsed.hostname.replace(/^\[|\]$/g, '');
-    const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
-    const started = Date.now();
-    const ok = await canConnectPort(host, port, timeoutMs);
-    return { ok, host, port, ms: Date.now() - started };
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
-  }
-}
-
-export async function describeAntigravityProxy(config) {
-  const configured = normalizeProxyUrl(config?.proxy);
-  if (configured) return { url: configured, source: 'config' };
-  if (config?.proxyMode === 'direct') return { url: '', source: 'disabled' };
-  const fromEnv = envProxyUrl();
-  if (fromEnv) return { url: fromEnv, source: 'env' };
-  for (const candidate of ['http://127.0.0.1:7897', 'http://127.0.0.1:7890', 'http://127.0.0.1:10809']) {
-    const url = new URL(candidate);
-    if (await canConnectPort(url.hostname, Number(url.port || 80))) {
-      return { url: candidate, source: 'auto' };
-    }
-  }
-  return { url: '', source: 'direct' };
-}
-
-export async function resolveAntigravityProxy(config) {
-  const info = await describeAntigravityProxy(config);
-  return info.url;
-}
-
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -275,22 +232,54 @@ async function terminateStaleDaemon(port, health, apiKey) {
   try { fs.unlinkSync(statePath()); } catch { /* ignore */ }
 }
 
-async function chooseAndStart(config) {
+async function shouldRestartForProxyChange(port, config, skipProxyCheck, getExpectedProxy) {
+  if (skipProxyCheck || !config?.apiKey) return false;
+  const rawAdmin = await localRequest(port, '/admin/status', { apiKey: config.apiKey, timeoutMs: 2500 }).catch(() => null);
+  if (rawAdmin?.status !== 200 || !rawAdmin.body || typeof rawAdmin.body !== 'object') return false;
+  // 登录回调监听进行中时不重启守护进程，避免打断正在等待浏览器授权的回调端口；回调阶段网关会自行刷新代理。
+  if (rawAdmin.body.login?.status === 'pending') return false;
+  const daemonProxy = rawAdmin.body.gateway?.proxy;
+  if (!daemonProxy || typeof daemonProxy !== 'object') return false;
+  const expected = await getExpectedProxy();
+  const expectedMasked = maskProxyUrl(expected.url);
+  if (String(daemonProxy.url || '') === expectedMasked) return false;
+  // 支持动态代理的新版网关（且非外部 shell 代理环境变量变化）优先原地刷新，避免重启中断其他会话的流式对话。
+  if (daemonProxy.dynamic === true && expected.source !== 'env') {
+    const refreshed = await localRequest(port, '/admin/proxy/refresh', {
+      method: 'POST',
+      apiKey: config.apiKey,
+      timeoutMs: 4000,
+    }).catch(() => null);
+    if (refreshed?.status === 200 && String(refreshed.body?.proxy?.url || '') === expectedMasked) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function chooseAndStart(config, { skipProxyCheck = false } = {}) {
+  let expectedProxyPromise = null;
+  const getExpectedProxy = () => {
+    if (!expectedProxyPromise) expectedProxyPromise = describeAntigravityProxy(config);
+    return expectedProxyPromise;
+  };
   const existingState = readJsonSafe(statePath(), null);
   if (existingState && Number.isInteger(existingState.port)) {
     const health = await checkHealth(existingState.port, { apiKey: config.apiKey });
     if (health) {
-      if (!health.version || health.version === VERSION) {
+      const versionOk = !health.version || health.version === VERSION;
+      if (versionOk && !(await shouldRestartForProxyChange(existingState.port, config, skipProxyCheck, getExpectedProxy))) {
         return { port: existingState.port, pid: health.pid || existingState.pid, reused: true };
       }
-      // 升级后旧版守护进程仍在运行时，先停旧进程再原地拉起新版，避免 v1.1.0 命令打到 v1.0.0 网关
+      // 升级后旧版守护进程仍在运行，或运行中网关代理与当前配置/本地探测不一致时，先停旧进程再原地拉起
       await terminateStaleDaemon(existingState.port, health, config.apiKey);
     }
   }
   const configuredPort = config.port;
   const configuredHealth = await checkHealth(configuredPort, { apiKey: config.apiKey });
   if (configuredHealth) {
-    if (!configuredHealth.version || configuredHealth.version === VERSION) {
+    const versionOk = !configuredHealth.version || configuredHealth.version === VERSION;
+    if (versionOk && !(await shouldRestartForProxyChange(configuredPort, config, skipProxyCheck, getExpectedProxy))) {
       writeJsonAtomic(statePath(), {
         pid: configuredHealth.pid || process.pid,
         port: configuredPort,
@@ -314,23 +303,15 @@ async function chooseAndStart(config) {
 
   appendLogFileReady();
   const logFd = fs.openSync(logPath(), 'a');
-  const proxyUrl = await resolveAntigravityProxy(config);
-  const proxyEnvKeys = ['HTTPS_PROXY', 'https_proxy', 'HTTP_PROXY', 'http_proxy', 'ALL_PROXY', 'all_proxy'];
-  const gatewayEnv = { ...process.env, ANTIGRAVITY_GATEWAY_CHILD: '1' };
-  if (proxyUrl) {
-    for (const key of proxyEnvKeys) gatewayEnv[key] = proxyUrl;
-    const bypass = new Set(
-      String(gatewayEnv.NO_PROXY || gatewayEnv.no_proxy || '')
-        .split(',')
-        .map((item) => item.trim())
-        .filter(Boolean),
-    );
-    for (const host of ['127.0.0.1', 'localhost', '::1']) bypass.add(host);
-    gatewayEnv.NO_PROXY = [...bypass].join(',');
-    gatewayEnv.no_proxy = gatewayEnv.NO_PROXY;
-  } else {
-    for (const key of proxyEnvKeys) delete gatewayEnv[key];
-  }
+  const inheritedProxy = envProxyUrl(process.env);
+  const proxyInfo = await getExpectedProxy();
+  const gatewayEnv = {
+    ...process.env,
+    ANTIGRAVITY_GATEWAY_CHILD: '1',
+    ANTIGRAVITY_INHERITED_PROXY: inheritedProxy,
+    ANTIGRAVITY_PROXY_SOURCE: proxyInfo.source,
+  };
+  applyProxyToEnv(gatewayEnv, proxyInfo.url);
   let child;
   let spawnError = null;
   try {
@@ -369,7 +350,7 @@ async function chooseAndStart(config) {
   throw new Error(`Antigravity 网关启动失败（端口 ${port}）${spawnMessage}${log ? `\n最近日志：\n${log}` : ''}`);
 }
 
-export async function ensureGateway({ createConfig = false } = {}) {
+export async function ensureGateway({ createConfig = false, skipProxyCheck = false } = {}) {
   let config = loadPluginConfig();
   if (!config) {
     if (!createConfig) return { configured: false, running: false };
@@ -385,7 +366,7 @@ export async function ensureGateway({ createConfig = false } = {}) {
   }
   return withLock(async () => {
     const freshConfig = loadPluginConfig() || config;
-    const started = await chooseAndStart(freshConfig);
+    const started = await chooseAndStart(freshConfig, { skipProxyCheck });
     return {
       configured: true,
       running: true,
@@ -458,10 +439,10 @@ export async function gatewayStatus() {
   };
 }
 
-export async function adminRequest(requestPath, { method = 'GET', body, timeoutMs = 15000 } = {}) {
+export async function adminRequest(requestPath, { method = 'GET', body, timeoutMs = 15000, skipProxyCheck = false } = {}) {
   const config = loadPluginConfig();
   if (!config) throw new Error('Antigravity 插件尚未初始化，请先运行 /agy-setup 或 /agy-login');
-  const gw = await ensureGateway({ createConfig: true });
+  const gw = await ensureGateway({ createConfig: true, skipProxyCheck });
   const port = gw.port || config.port;
   const freshConfig = loadPluginConfig() || config;
   const res = await localRequest(port, requestPath, {
@@ -513,7 +494,7 @@ export async function waitForLogin({ timeoutMs = 90000, onPending } = {}) {
   const deadline = Date.now() + timeoutMs;
   let announced = false;
   while (Date.now() < deadline) {
-    const status = await adminRequest('/admin/login/status', { timeoutMs: 4000 }).catch(() => null);
+    const status = await adminRequest('/admin/login/status', { timeoutMs: 4000, skipProxyCheck: true }).catch(() => null);
     if (status) {
       if (status.status === 'completed') return status;
       if (status.status === 'failed') throw new Error(status.error || 'Antigravity 登录失败');
@@ -522,5 +503,5 @@ export async function waitForLogin({ timeoutMs = 90000, onPending } = {}) {
     }
     await sleep(600);
   }
-  return await adminRequest('/admin/login/status', { timeoutMs: 4000 }).catch(() => ({ status: 'pending' }));
+  return await adminRequest('/admin/login/status', { timeoutMs: 4000, skipProxyCheck: true }).catch(() => ({ status: 'pending' }));
 }

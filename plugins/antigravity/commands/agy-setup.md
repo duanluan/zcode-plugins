@@ -1,5 +1,5 @@
 ---
-description: Antigravity 首次向导：登录 Google 账号、提示选择当前账号可用的模型、把模型写入 ZCode 供应商配置、发一条真实小请求验证整条调用路径。示例：/agy-setup
+description: Antigravity 首次向导：检查代理、登录 Google 账号、提示选择当前账号可用的模型、把模型写入 ZCode 供应商配置、发一条真实小请求验证整条调用路径。示例：/agy-setup
 allowed-tools: Bash(ls:*), Bash(tail:*), Bash(sh:*), Bash(for /d:*), AskUserQuestion
 ---
 
@@ -29,9 +29,14 @@ for /d %M in ("%USERPROFILE%\.zcode\cli\plugins\cache\*") do @for /d %V in ("%M\
 
 ## 步骤
 
-1. 先看状态，执行 `<CLI> status --no-quota`。
+1. 先看状态与代理，执行 `<CLI> status --no-quota`。
 
-留意输出里的 `- 代理：` 行：已配置、环境变量或自动探测到本地代理会直接使用；显示“直连”时先继续，登录若因网络失败再按第 2 步设置代理。
+   根据输出里的 `- 代理：` 行处理：
+   - 显示已生效代理（来源为“配置”“环境变量”或“自动探测到本地代理”）：如果输出同时提示运行中网关生效代理与当前配置/探测不一致，先执行 `<CLI> restart` 重载网关再继续；否则直接使用该代理继续第 2 步。若来源是环境变量或自动探测，顺带提示用户后续随时可用 `/agy-proxy <地址>` 固定或 `/agy-proxy off` 切直连。
+   - 显示 `直连（已关闭代理）`：说明用户主动关闭过代理，尊重该设置，直接继续第 2 步。
+   - 显示 `直连（未配置、环境变量为空、未探测到本地代理）`：在登录前用提问工具询问用户（说明当前未检测到本机代理；若访问 Google 需要代理，可现在设置 HTTP / HTTPS 代理地址，例如 `http://127.0.0.1:7897`，不支持 SOCKS；选项：直接尝试直连 / 配置 HTTP 代理）。
+     - 用户选择配置 HTTP 代理并给出地址后，执行 `<CLI> proxy "<地址>"`（地址无效时把报错原样告诉用户请其重填），设置成功后再继续第 2 步。
+     - 用户选择直接尝试直连则直接继续第 2 步。绝不要自行猜测或替用户填写代理地址。
 
 2. 登录。先看第 1 步输出里的 `- 激活账号：`：
    - 显示 `未登录`：直接执行下面的登录命令。
@@ -40,7 +45,7 @@ for /d %M in ("%USERPROFILE%\.zcode\cli\plugins\cache\*") do @for /d %V in ("%M\
    执行 `<CLI> login --wait 90`。
 
 - 命令会打开浏览器并在终端打印 Google 授权链接。如果出现 `等待授权超时`，说明用户还没在浏览器完成授权：告诉用户“请在浏览器完成 Google 授权，完成后回复我继续”，等用户回复后再执行一次 `<CLI> status --no-quota`，显示登录账号后继续第 3 步，不要自己反复重跑 `login`。
-- 登录失败（命令非零退出并打印错误）时把错误原文告诉用户：如果错误是 `fetch failed`、连接超时或代理相关错误，先询问用户本机 HTTP 代理地址（例如 `http://127.0.0.1:7897`），执行 `<CLI> proxy "<地址>"` 设置代理，再重新执行一次 `<CLI> login --wait 90`；其他错误直接停住，不要自行填写代理地址。
+- 登录失败（命令非零退出并打印错误）时把错误原文告诉用户：如果错误是 `fetch failed`、连接超时或代理相关错误，先询问用户是否设置或更换本机 HTTP 代理地址（例如 `http://127.0.0.1:7897`，若此前命中了不可用的自动探测/旧代理也可切为 `off` 直连），按用户回复执行 `<CLI> proxy "<地址或off>"`（即使用户确认保持当前自动探测到的代理地址，也执行一次 `<CLI> proxy "<地址>"` 或 `<CLI> restart` 确保网关已加载该代理），再重新执行一次 `<CLI> login --wait 90`；其他错误直接停住，不要自行填写代理地址。
 - 若提示找不到浏览器或无法打开，让用户手动复制命令输出的链接。
 - 成功后命令会提示下一步。
 
@@ -58,6 +63,7 @@ for /d %M in ("%USERPROFILE%\.zcode\cli\plugins\cache\*") do @for /d %V in ("%M\
 5. 验证整条调用路径（发一条很小的真实请求），执行 `<CLI> test`。
 
 - 输出 `模型 <id> 调用成功` 即完成。失败时执行 `<CLI> doctor`，把 doctor 的全部输出和失败原因原样告诉用户，停住不要继续改配置。
+- 若失败原因包含 `User location is not supported` / `地区不受支持`：`doctor` 全绿属正常现象（`loadCodeAssist` 与模型目录不触发 Gemini 推理层的地区校验），向用户说明排查顺序——检查代理分流规则里 `daily-cloudcode-pa.googleapis.com` / `cloudcode-pa.googleapis.com` 实际走的节点、尝试换一个干净的美/日/新节点，并核对 Google 账号服务条款关联国家（`https://policies.google.com/terms`）；如已启用 Claude 模型，也可建议用户稍后跑 `/agy test claude-sonnet-5-5` 交叉验证。
 
 6. 收尾告诉用户：
    - 供应商 `Google Antigravity` 已写入，已启用的模型以第 3 步用户选择为准。**如果 ZCode 模型列表里没有马上出现它**，完全退出并重新打开 ZCode，然后在模型选择里选 `Google Antigravity` 下的已启用模型。
