@@ -1,5 +1,9 @@
 # Google Antigravity 供应商（antigravity）
 
+> **已停用（2026-12-30）**：本插件已从插件市场下架，不再提供安装与维护。Google Antigravity 服务条款禁止通过第三方软件、代理或包装工具访问其服务，官方会对这类接入停用账号（403 `violation of Terms of Service`）；本插件属于这类第三方本机网关，继续使用有账号被停用的风险。[zcode-pro](https://github.com/duanluan/zcode-pro) 下个版本会推出无风险的 ACP 方式调用 Antigravity；在此之前如需使用 Gemini，请改用官方 Google Antigravity 客户端，或在第三方工具中配置 Google AI Studio / Vertex AI 的 API key。
+>
+> **已安装用户的清理步骤**：先运行 `/agy unsync`（移除 ZCode 里的 `Google Antigravity` 供应商配置）、`/agy stop`（停止本机网关）与 `/agy logout`（可选，退出当前账号；多账号可直接删除 `~/.zcode/antigravity-accounts.json`），再在 ZCode 插件管理中卸载本插件。以下正文仅作为历史存档保留。
+
 [← 返回插件总览](../../README.md#-插件一览)
 
 **装后必做：`/agy-setup`**——登录 Google 账号、选择当前账号可用的模型、把模型写入 ZCode 供应商配置，并发一条真实小请求验证。
@@ -21,7 +25,7 @@ Google Antigravity（Cloud Code Assist）使用 Google OAuth 授权，请求格�
 - **把启用的模型写入 ZCode 供应商配置**：新版写入 `~/.zcode/v2/provider_config.json`，旧版 `~/.zcode/v2/config.json` 存在时同步写入；写入前自动备份，只修改本插件创建的供应商条目；`/agy unsync` 只删除本插件写入的条目
 - **代理管理与分层体检**：用 `/agy-proxy` 单独管理访问 Google 的 HTTP 代理，用 `/agy doctor` 做从配置、代理、凭据到上游连通的一键端到端体检
 
-> 风险提示：插件目前可以正常使用，但它不是 Google 官方支持的接入方式，而是通过本机网关以自己的请求访问 Google Antigravity（Cloud Code Assist）。Google Antigravity 对反向代理、非官方客户端及异常请求特征有检测和限制，使用本插件存在账号被限流、限制功能或封禁的风险。请自行评估并遵守 Google 服务条款；非官方集成与 Google 无关，也未获 Google 认可。
+> 风险提示（历史存档）：本插件不是 Google 官方支持的接入方式，而是通过本机网关以自己的请求访问 Google Antigravity（Cloud Code Assist）。Google Antigravity 服务条款禁止通过第三方软件、代理或包装工具访问其服务，且会对反向代理、非官方客户端及异常请求特征实施限流、功能限制或停用账号，因此本插件已于 2026-12-30 停用下架。
 
 ## 快速开始
 

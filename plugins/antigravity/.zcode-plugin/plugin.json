@@ -1,9 +1,0 @@
-{
-  "name": "antigravity",
-  "version": "1.1.1",
-  "description": "接入 Google Antigravity（Cloud Code Assist）：支持多账号隔离档案与手动切换、混合目录（含 Gemini Helium / Gemini 4 / Claude 5.5 及上游动态发现）、分层冷却熔断与端到端体检。本机网关仅监听 127.0.0.1，以 google-generative-ai 协议接入 ZCode；安装后运行 /agy-setup 登录并写入供应商配置。",
-  "author": {
-    "name": "duanluan"
-  },
-  "commands": "./commands"
-}

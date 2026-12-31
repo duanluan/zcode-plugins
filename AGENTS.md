@@ -14,6 +14,7 @@ scripts/install-plugin-local.sh --all            # 同步 plugins/ 下全部插�
 
 - 机制：ZCode 加载的是已安装目录 `~/.zcode/cli/plugins/cache/duanluan-zcode-plugins/<插件名>/<版本>/` 的拷贝，改源码不会自动生效；脚本用 rsync 把 `plugins/<插件名>/` 镜像同步到该目录，不改源码版本号、不发市场。升版后重跑脚本即可：自动建新版本目录并把本地安装记录指过去。
 - 版本号三处必须一致：根 `marketplace.json` 条目、`ui-plugins/<名>/.zcode-plugin/plugin.json`、`ui-plugins/<名>/package.json`，不一致 `pnpm build` 直接失败。
+- 停用下架某个插件时，在 `ui-plugins/<名>/` 下放置 `.disabled` 标记文件并从根 `marketplace.json` 移除对应条目；`pnpm build` 会校验该条目已移除、跳过构建并删除 `plugins/<名>/`（源码保留在 `ui-plugins/<名>/` 归档）。
 - 脚本报“本地还没装过该插件”时：先在 ZCode 插件市场装一次该插件（版本不一致没关系）。
 - 本地安装只对本机生效。正式发布走：推送 GitHub → 插件市场源面板刷新 → 重装插件（见 README 安装节，由用户操作）。发布后本地那份会被市场版本覆盖，要保留开发中的改动就重新跑一次脚本。
 - **只更新某个插件时，提交里只带这个插件的 `build-info.json`**：`pnpm build` 会按构建时间重写全部插件的 `build-info.json`，其他插件的时间戳变化没有实际意义，留在工作区不要提交。

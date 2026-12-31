@@ -1,6 +1,6 @@
 # zcode-plugins
 
-ZCode 插件市场，市场名 `duanluan-zcode-plugins`。围绕模型接入、token 效率与代码质量：ZCode Vision 让纯文本模型也能读懂图片，Headroom 在请求层压缩对话历史，rtk 在源头压缩命令输出，OpenCodeReview 提供 Git 变更的行级代码评审，Web Search 补上第三方模型供应商缺失的网页搜索能力，Sub Agent 让子智能体用指定的供应商、模型和思考等级，Antigravity 让 ZCode 通过 Google 账号接入 Google Antigravity（Cloud Code Assist）的 Gemini 4 等模型，Remote Connections 保存 SSH 登录信息、让会话里的 AI 直接在已保存的机器上执行命令（密码加密存本机、不进对话）。
+ZCode 插件市场，市场名 `duanluan-zcode-plugins`。围绕模型接入、token 效率与代码质量：ZCode Vision 让纯文本模型也能读懂图片，Headroom 在请求层压缩对话历史，rtk 在源头压缩命令输出，OpenCodeReview 提供 Git 变更的行级代码评审，Web Search 补上第三方模型供应商缺失的网页搜索能力，Sub Agent 让子智能体用指定的供应商、模型和思考等级，Remote Connections 保存 SSH 登录信息、让会话里的 AI 直接在已保存的机器上执行命令（密码加密存本机、不进对话）。
 
 ## ✨ 插件一览
 
@@ -12,10 +12,11 @@ ZCode 插件市场，市场名 `duanluan-zcode-plugins`。围绕模型接入、t
 | [OpenCodeReview](plugins/open-code-review/README.md) | 1.2.2 | Git 变更行级 AI 评审，结果面板可勾选处理 | **/ocr-setup**、/ocr-delegate-review、/ocr-review、/ocr-scan、/ocr |
 | [Web Search](plugins/web-search/README.md) | 1.0.0 | 多引擎网页搜索与整页抓取，补上不支持原生搜索的供应商（43 个引擎，19 个免 key） | **/web-search-setup**、/web-search-config、/web-search-test、/web-search-doctor、/web-search |
 | [Sub Agent](plugins/subagent/README.md) | 1.0.0 | 给子智能体指定用哪家的哪个模型和哪一档思考等级（供应商顺序、模糊/精确匹配，思考等级模型不支持时自动适配），启动子智能体 | **/subagent-setup**、/subagent、/subagent-list、/subagent-cleanup、/subagent-help |
-| [Antigravity](plugins/antigravity/README.md) | 1.1.1 | 接入 Google Antigravity（Cloud Code Assist）：多账号隔离档案、混合目录（含 Gemini Helium / Gemini 4 / Claude 5.5 与上游动态发现）、分层冷却熔断与本机 google-generative-ai 网关 | **/agy-setup**、/agy-login、/agy-account、/agy-status、/agy-sync、/agy-models、/agy-proxy、/agy-help、/agy |
 | [Remote Connections](plugins/remote-connections/README.md) | 1.0.0 | 保存 SSH 登录信息（加密存本机），会话里的 AI 用 remote_exec 在已保存的机器上执行命令，密码不进对话；执行确认跟会话权限走 | **/remote** |
 
 点击插件名进入该插件的完整文档。
+
+> **已停用插件**：[Antigravity](ui-plugins/antigravity/README.md) 已于 2026-12-30 停用并从插件市场下架。Google Antigravity 服务条款禁止通过第三方软件、代理或包装工具访问其服务，官方会对这类接入停用账号（403 `violation of Terms of Service`）；本插件属于这类第三方本机网关，继续使用有风险。[zcode-pro](https://github.com/duanluan/zcode-pro) 下个版本会推出无风险的 ACP 方式调用 Antigravity；在此之前如需使用 Gemini，请改用官方 Google Antigravity 客户端，或在第三方工具中配置 Google AI Studio / Vertex AI 的 API key。
 
 | 插件 | 界面 | 显示内容 | 出现时机 |
 |---|---|---|---|
